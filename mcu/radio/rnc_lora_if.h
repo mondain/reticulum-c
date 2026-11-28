@@ -24,8 +24,14 @@
 extern "C" {
 #endif
 
+/* Packets waiting to be sent: up to RNC_LORA_TXQ of them sharing RNC_LORA_TXQ_BYTES, the byte budget of the stock
+ * RNode firmware's queue. A host without flow control, as Reticulum is by default, sends bursts and expects the radio
+ * to hold them. */
 #ifndef RNC_LORA_TXQ
-#define RNC_LORA_TXQ 3u /* packets waiting to be sent */
+#define RNC_LORA_TXQ 64u
+#endif
+#ifndef RNC_LORA_TXQ_BYTES
+#define RNC_LORA_TXQ_BYTES 6144u
 #endif
 /* a queued packet older than this is dropped instead of sent late */
 #ifndef RNC_LORA_TXQ_LIFE_MS
@@ -63,8 +69,8 @@ typedef struct rnc_lora_if {
   uint8_t state; /* 0 down, 1 receiving, 2 waiting for the channel, 3 transmitting */
   uint64_t retry_us;
   /* transmit queue */
-  uint8_t q[RNC_LORA_TXQ][RNC_AIR_PACKET_MAX];
-  uint16_t q_size[RNC_LORA_TXQ];
+  uint8_t q_data[RNC_LORA_TXQ_BYTES]; /* each packet in one piece, in order, wrapping to the start */
+  uint16_t q_off[RNC_LORA_TXQ], q_size[RNC_LORA_TXQ];
   uint64_t q_time_ms[RNC_LORA_TXQ];
   uint8_t q_head, q_count;
   /* the packet being sent */
@@ -93,6 +99,8 @@ void rnc_lora_if_stop(rnc_lora_if *li);
  * _start returns. */
 int rnc_lora_if_reconfigure(rnc_lora_if *li, const rnc_lora_params *params);
 
+/* 1 when a packet of `size` bytes would be accepted now. */
+int rnc_lora_if_room(const rnc_lora_if *li, size_t size);
 /* Queues a packet: RNC_OK-style 0 when queued, -1 dropped (queue full, too large). */
 int rnc_lora_if_send(rnc_lora_if *li, const uint8_t *packet, size_t size, uint64_t now_us);
 /* Copies the next complete received packet to `out` (capacity at least 508) and returns

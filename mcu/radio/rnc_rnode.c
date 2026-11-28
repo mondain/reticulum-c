@@ -222,8 +222,8 @@ static void handle(rnc_rnode *rn, uint8_t cmd, const uint8_t *data, size_t size,
       rn->ready_owed = 1;
       break;
     }
-    if (rn->li->q_count < RNC_LORA_TXQ)
-      send_ready(rn); /* room for another */
+    if (rnc_lora_if_room(rn->li, RNC_AIR_PACKET_MAX))
+      send_ready(rn); /* room for another, whatever its size */
     else
       rn->ready_owed = 1; /* full: READY follows when a slot is free again, whatever frees it */
     break;
@@ -415,7 +415,7 @@ unsigned rnc_rnode_step(rnc_rnode *rn, uint64_t now_us) {
   if (!rn->li)
     return wait;
   wait = rnc_lora_if_step(rn->li, now_us);
-  if (rn->ready_owed && rn->li->q_count < RNC_LORA_TXQ) {
+  if (rn->ready_owed && rnc_lora_if_room(rn->li, RNC_AIR_PACKET_MAX)) {
     rn->ready_owed = 0;
     send_ready(rn); /* a slot is free: sent, stale, failed or wiped */
   }

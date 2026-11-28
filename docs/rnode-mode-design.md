@@ -95,8 +95,9 @@ and restarts it. The airtime budget and CSMA state survive a reconfigure.
 - Air to host: rnc_lora_if_recv() returns a reassembled packet; the module sends the
   RSSI and SNR reports (0x23, 0x24) and then the data frame, in the order the reference
   expects.
-- Flow control: the module answers READY (0x0f) when the transmit queue can take
-  another packet, so the host cannot overrun RNC_LORA_TXQ.
+- Flow control: the module answers READY (0x0f) when the transmit queue has room for a
+  full-size packet, so the host cannot overrun it. (The queue holds up to 64 packets in
+  6144 bytes; it held 3 packets until 0.8.0, which lost most of a host's burst.)
 
 ### 6.4 Regulatory behaviour in rnode mode (my proposal, to be confirmed)
 

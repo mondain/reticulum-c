@@ -186,7 +186,9 @@ registers; the 500 kHz bandwidth errata registers; PA configuration for PA_BOOST
 18..20 with the PA DAC) or RFO (0..14 dBm) and the matching over-current setting. Header
 mode can be switched to implicit (needed only for SF6, which the interface does not offer).
 
-Interface adapter (rnc_lora_if): a queue of three packets; each is checked against the
+Interface adapter (rnc_lora_if): a queue of up to 64 packets sharing 6144 bytes (the byte
+budget of the stock RNode firmware's queue), each held in one piece; a packet that does not
+fit is dropped and counted. Each queued packet is checked against the
 airtime budget (a packet longer than the whole budget is dropped as unsendable), waits for
 the channel (DIFS plus a random window, frozen while the channel is busy, growing after
 interruptions), is checked against the budget again when the channel is won, books its

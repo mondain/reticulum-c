@@ -65,16 +65,40 @@ int rnc_lora_if_reconfigure(rnc_lora_if *li, const rnc_lora_params *params) {
 
 uint32_t rnc_lora_if_bitrate(const rnc_lora_if *li) { return rnc_lora_bitrate(&li->params); }
 
+/* Where a packet of `size` bytes would go in the queue, or -1 when it does not fit. */
+static int32_t queue_place(const rnc_lora_if *li, size_t size) {
+  uint32_t first, end;
+  unsigned last;
+  if (li->q_count >= RNC_LORA_TXQ || size > RNC_LORA_TXQ_BYTES)
+    return -1;
+  if (!li->q_count)
+    return 0;
+  last = (li->q_head + li->q_count - 1u) % RNC_LORA_TXQ;
+  first = li->q_off[li->q_head];
+  end = (uint32_t)li->q_off[last] + li->q_size[last];
+  if (li->q_off[last] >= first) { /* not wrapped: behind the last one, or back at the start */
+    if (RNC_LORA_TXQ_BYTES - end >= size)
+      return (int32_t)end;
+    return first >= size ? 0 : -1;
+  }
+  return first - end >= size ? (int32_t)end : -1;
+}
+
+int rnc_lora_if_room(const rnc_lora_if *li, size_t size) { return queue_place(li, size) >= 0; }
+
 int rnc_lora_if_send(rnc_lora_if *li, const uint8_t *packet, size_t size, uint64_t now_us) {
   unsigned slot;
+  int32_t at;
   if (li->state == S_DOWN || !packet || size == 0u || size > RNC_AIR_PACKET_MAX)
     return -1;
-  if (li->q_count >= RNC_LORA_TXQ) {
+  at = queue_place(li, size);
+  if (at < 0) {
     li->stats.tx_dropped_queue++;
     return -1;
   }
   slot = (li->q_head + li->q_count) % RNC_LORA_TXQ;
-  memcpy(li->q[slot], packet, size);
+  memcpy(li->q_data + at, packet, size);
+  li->q_off[slot] = (uint16_t)at;
   li->q_size[slot] = (uint16_t)size;
   li->q_time_ms[slot] = now_us / 1000u;
   li->q_count++;
@@ -130,7 +154,7 @@ static void poll_receive(rnc_lora_if *li, uint64_t now_us) {
 
 /* builds frame `li->tx_frame` of the head packet and starts it; 0 or -1 */
 static int start_frame(rnc_lora_if *li) {
-  const uint8_t *packet = li->q[li->q_head];
+  const uint8_t *packet = li->q_data + li->q_off[li->q_head];
   size_t size = li->q_size[li->q_head];
   size_t n = rnc_air_build(packet, size, li->tx_seq, li->tx_frame, li->frame);
   if (!n || li->modem->ops->start_tx(li->modem, li->frame, n) != 0)
