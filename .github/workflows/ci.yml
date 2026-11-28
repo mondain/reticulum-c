@@ -17,7 +17,8 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y cmake ninja-build libssl-dev libbz2-dev clang
+      # dbus and libdbus-1-dev: Bluetooth LE RNodes (BlueZ), tested against a stand-in on a private bus
+      - run: sudo apt-get update && sudo apt-get install -y cmake ninja-build libssl-dev libbz2-dev clang pkg-config libdbus-1-dev dbus
       # the AutoInterface test builds private network namespaces, which this image restricts by default
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Configure

@@ -3,6 +3,9 @@
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE 1
 #endif
+#ifdef RNC_HAVE_BLE
+#include "ble_bluez.h"
+#endif
 #include <arpa/inet.h>
 #include <errno.h>
 #include <limits.h>
@@ -414,6 +417,11 @@ typedef struct host_interface {
   uint64_t radio_deadline;
   pid_t child;
   int kiss, gave_up, connect_failed, rnode_detected, rnode_tcp;
+  /* an RNode over Bluetooth LE: the link being made, and its stream once made */
+  int rnode_ble, ble_fd, ble_reported;
+#ifdef RNC_HAVE_BLE
+  rnc_ble_link *ble;
+#endif
   uint64_t last_write_ms;
   int sam_role, sam_step, i2p_ready, sam_streamed;
   char sam_line[RNC_I2P_REPLY_MAX];
@@ -933,6 +941,49 @@ static int looked_up(rnc_host *h, host_interface *f) {
   lookup_free(l);
   return !failed;
 }
+static void ble_abandon(host_interface *f) {
+#ifdef RNC_HAVE_BLE
+  rnc_ble_release(f->ble);
+  f->ble = NULL;
+#endif
+  if (f->rnode_ble && f->ble_fd >= 0)
+    close(f->ble_fd);
+  f->ble_fd = -1;
+}
+/* 1 when a Bluetooth link to the radio is made and waits to be taken; 0 while it is being made, or when that failed,
+ * which counts as a failed connection attempt */
+static int ble_ready(rnc_host *h, host_interface *f) {
+#ifdef RNC_HAVE_BLE
+  char why[200] = "";
+  int state;
+  if (f->ble_fd >= 0)
+    return 1;
+  if (!f->ble) {
+    f->ble = rnc_ble_open(f->address + 6);
+    if (!f->ble)
+      note_connect_failure(h, f);
+    return 0;
+  }
+  state = rnc_ble_poll(f->ble, &f->ble_fd, why, sizeof(why));
+  if (!state)
+    return 0;
+  rnc_ble_release(f->ble);
+  f->ble = NULL;
+  if (state > 0) {
+    f->ble_reported = 0;
+    return 1;
+  }
+  rnc_logf(f->ble_reported ? RNC_LOG_DEBUG : RNC_LOG_WARNING, "host", "interface %s: Bluetooth: %s", f->status.name,
+           why);
+  f->ble_reported = 1;
+  f->status.last_errno = ENOTCONN;
+  note_connect_failure(h, f);
+#else
+  (void)h;
+  (void)f;
+#endif
+  return 0;
+}
 static uint16_t bound_port(int fd) {
   struct sockaddr_storage a;
   socklen_t n = sizeof(a);
@@ -1174,6 +1225,11 @@ static int rnode_tcp_open(host_interface *f) {
   return fd;
 }
 static int device_open(host_interface *f) {
+  if (f->rnode_ble) { /* the link made by ble_ready() */
+    const int fd = f->ble_fd;
+    f->ble_fd = -1;
+    return fd;
+  }
   if (f->rnode_tcp)
     return rnode_tcp_open(f);
   if (f->status.kind == RNC_HOST_PIPE)
@@ -1826,6 +1882,7 @@ rnc_result rnc_host_remove(rnc_host *h, uint32_t id) {
       (void)rnc_host_remove(h, h->interfaces[i].status.interface_id);
   disconnect_interface(h, f, 0);
   lookup_abandon(f);
+  ble_abandon(f);
   free(f->i2p_peers);
   if (f->discovery_fd >= 0)
     close(f->discovery_fd);
@@ -1941,6 +1998,7 @@ rnc_result rnc_host_add(rnc_host *h, uint32_t id, const rnc_host_config *c) {
     return RNC_NO_SPACE;
   memset(f, 0, sizeof(*f));
   f->fd = f->discovery_fd = f->unicast_fd = -1;
+  f->ble_fd = -1;
   f->used = 1;
   f->status.interface_id = id;
   f->status.kind = c->kind;
@@ -2205,7 +2263,16 @@ rnc_result rnc_host_add(rnc_host *h, uint32_t id, const rnc_host_config *c) {
       r = RNC_INVALID;
       goto fail;
     }
-    if (c->kind == RNC_HOST_RNODE && !strncasecmp(f->address, "tcp://", 6)) {
+    if (c->kind == RNC_HOST_RNODE && !strncasecmp(f->address, "ble://", 6)) {
+      /* an RNode over Bluetooth LE: the link is made from the poll loop */
+#ifdef RNC_HAVE_BLE
+      f->rnode_ble = 1;
+#else
+      rnc_logf(RNC_LOG_ERROR, "host", "interface %s: built without Bluetooth (libdbus)", f->status.name);
+      r = RNC_UNSUPPORTED;
+      goto fail;
+#endif
+    } else if (c->kind == RNC_HOST_RNODE && !strncasecmp(f->address, "tcp://", 6)) {
       /* a WiFi RNode: connect now, set the radio up when the socket opens */
       f->rnode_tcp = 1;
       if (!is_numeric_host(f->address + 6)) {
@@ -3706,7 +3773,7 @@ static rnc_result receive_stream(rnc_host *h, host_interface *f,
        * is EOF; actual serial hangup is handled from POLLHUP in the pump. */
       if (f->status.kind == RNC_HOST_TCP_CONNECT ||
           f->status.kind == RNC_HOST_I2P || f->status.kind == RNC_HOST_PIPE ||
-          f->rnode_tcp)
+          f->rnode_tcp || f->rnode_ble)
         disconnect_interface(h, f, 0);
       return RNC_OK;
     }
@@ -3888,7 +3955,7 @@ static rnc_result flush_interface(rnc_host *h, host_interface *f) {
       sent = sendto(fd, q->data, q->size, 0, (struct sockaddr *)&f->peer,
                     f->peer_size);
   } else if (f->status.kind == RNC_HOST_TCP_CONNECT ||
-             f->status.kind == RNC_HOST_PIPE || f->rnode_tcp) {
+             f->status.kind == RNC_HOST_PIPE || f->rnode_tcp || f->rnode_ble) {
 #ifdef MSG_NOSIGNAL
     sent = send(fd, q->data + q->offset, q->size - q->offset, MSG_NOSIGNAL);
 #else
@@ -4068,7 +4135,7 @@ rnc_result rnc_host_step(rnc_host *h, int timeout, uint64_t unix_seconds,
         !(f->sam_role == SAM_CONNECT &&
           !((parent = find_interface(h, f->status.parent_id)) &&
             parent->i2p_ready)) &&
-        (!f->by_name || looked_up(h, f))) {
+        (!f->by_name || looked_up(h, f)) && (!f->rnode_ble || ble_ready(h, f))) {
       if (f->status.kind == RNC_HOST_TCP_CONNECT ||
           f->status.kind == RNC_HOST_I2P) {
         if (connect_interface(h, f) < 0) {
