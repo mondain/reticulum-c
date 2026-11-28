@@ -3792,27 +3792,48 @@ static rnc_result receive_stream(rnc_host *h, host_interface *f,
   }
   return RNC_OK;
 }
+/* The call sign, queued on a radio as a frame of its own. 1 when it was queued. */
+static int queue_beacon(host_interface *f) {
+  host_frame *b;
+  if (f->queue_count >= RNC_HOST_QUEUE_FRAMES)
+    return 0;
+  b = &f->queue[f->queue_count];
+  memset(b, 0, sizeof(*b));
+  b->beacon = 1;
+  if (rnc_host_frame_encode(RNC_HOST_KISS_FRAMING, (uint8_t)(f->kiss_port << 4), (const uint8_t *)f->callsign,
+                            f->callsign_size, b->data, sizeof(b->data), &b->size) != RNC_OK ||
+      select_prefix(f, b) != RNC_OK)
+    return 0;
+  ++f->queue_count;
+  return 1;
+}
+/* An RNode Multi device has one station ID timer for all its radios, as the reference: any radio's ordinary
+ * transmission starts it, and when it runs out every radio sends the call sign, one set not to transmit too. */
+static void multi_station_id(rnc_host *h, host_interface *dev) {
+  size_t i;
+  int queued = 0;
+  if (!dev->callsign_size || !dev->first_tx_set || h->now < dev->first_tx + (uint64_t)dev->radio.id_interval * 1000u)
+    return;
+  for (i = 0; i < RNC_HOST_SLOTS; ++i) {
+    host_interface *c = &h->interfaces[i];
+    if (c->used && c->multi_sub && c->status.parent_id == dev->status.interface_id && c->status.online &&
+        c->status.radio_ready)
+      queued |= queue_beacon(c);
+  }
+  if (queued)
+    dev->first_tx_set = 0; /* restarts with the next ordinary transmission */
+}
 static rnc_result flush_interface(rnc_host *h, host_interface *f) {
   host_frame *q;
   host_interface *socket_owner = f;
   size_t i, index = 0;
   ssize_t sent;
   int fd, delivered = 1;
-  if (f->callsign_size && f->first_tx_set && f->status.online &&
-      f->status.radio_ready && f->queue_count < RNC_HOST_QUEUE_FRAMES &&
-      h->now >= f->first_tx + (uint64_t)f->radio.id_interval * 1000u) {
-    host_frame *b = &f->queue[f->queue_count];
-    memset(b, 0, sizeof(*b));
-    b->beacon = 1;
-    if (rnc_host_frame_encode(RNC_HOST_KISS_FRAMING,
-                              (uint8_t)(f->kiss_port << 4),
-                              (const uint8_t *)f->callsign, f->callsign_size,
-                              b->data, sizeof(b->data), &b->size) == RNC_OK &&
-        select_prefix(f, b) == RNC_OK) {
-      ++f->queue_count;
-      f->first_tx_set = 0; /* restarts with the next ordinary transmission */
-    }
-  }
+  if (f->status.kind == RNC_HOST_RNODE_MULTI)
+    multi_station_id(h, f);
+  else if (!f->multi_sub && f->callsign_size && f->first_tx_set && f->status.online && f->status.radio_ready &&
+           h->now >= f->first_tx + (uint64_t)f->radio.id_interval * 1000u && queue_beacon(f))
+    f->first_tx_set = 0; /* restarts with the next ordinary transmission */
   /* the line to a Weave switch carries the handshake before it is "online" */
   if (!f->queue_count || f->connecting ||
       !(f->status.kind == RNC_HOST_WEAVE && !f->weave_peer ? f->fd >= 0
@@ -3910,9 +3931,11 @@ static rnc_result flush_interface(rnc_host *h, host_interface *f) {
       if (f->flow_control)
         f->ready = 0;
     } else if (!q->control) {
-      if (f->callsign_size && !f->first_tx_set) {
-        f->first_tx = h->now;
-        f->first_tx_set = 1;
+      /* a Multi device keeps the one timer for its radios */
+      host_interface *timed = f->multi_sub ? find_interface(h, f->status.parent_id) : f;
+      if (timed && f->callsign_size && !timed->first_tx_set) {
+        timed->first_tx = h->now;
+        timed->first_tx_set = 1;
       }
       if (delivered) {
         ++f->status.tx_packets;

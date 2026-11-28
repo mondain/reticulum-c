@@ -330,6 +330,46 @@ static void stats(void) {
   puts("rnode multi statistics test passed");
 }
 
+static int is_callsign(const radio_seen *r) {
+  return r->last_data_size == 6 && !memcmp(r->last_data, "N0CALL", 6);
+}
+/* One station ID timer for the device, as the reference: started by the first ordinary transmission of any radio,
+ * and when it runs out the call sign goes out on every radio, one set not to transmit too. */
+static void station_id(void) {
+  static const uint8_t types[2] = {0x00, 0x00};
+  rnc_host_subradio subs[2];
+  rnc_host_config c;
+  rnc_packet plain = {0};
+  rig r;
+  subs[0] = sub("A", 0, 915000000, 125000, 10, 7, 5);
+  subs[1] = sub("B", 1, 868000000, 125000, 10, 7, 5);
+  subs[1].no_output = 1;
+  rig_start(&r, 1, 1, 74, types, 2);
+  c = multi_config(ptsname(r.e.master), subs, 2);
+  c.id_callsign = "N0CALL";
+  c.id_interval = 10;
+  CHECK(rnc_host_add(r.host, 1, &c) == RNC_OK);
+  rig_run(&r, 30000); /* nothing sent, nothing to identify */
+  CHECK(r.e.radio[0].data_frames == 0 && r.e.radio[1].data_frames == 0);
+  plain.flags = 8;
+  plain.data_size = 1;
+  plain.data[0] = 0x11;
+  CHECK(rnc_node_send(r.node, &plain, 1700000000, r.now) == RNC_OK);
+  rig_run(&r, 8000);
+  CHECK(r.e.radio[0].data_frames == 1 && r.e.radio[1].data_frames == 0);
+  rig_run(&r, 4000);
+  CHECK(r.e.radio[0].data_frames == 2 && is_callsign(&r.e.radio[0]));
+  CHECK(r.e.radio[1].data_frames == 1 && is_callsign(&r.e.radio[1]));
+  CHECK(r.e.unselected == 0);
+  rig_run(&r, 30000); /* the ID does not start the timer again */
+  CHECK(r.e.radio[0].data_frames == 2 && r.e.radio[1].data_frames == 1);
+  CHECK(rnc_node_send(r.node, &plain, 1700000000, r.now) == RNC_OK);
+  rig_run(&r, 12000); /* the next transmission does */
+  CHECK(r.e.radio[0].data_frames == 4 && r.e.radio[1].data_frames == 2 && is_callsign(&r.e.radio[1]));
+  rig_stop(&r);
+  puts("rnode multi station ID test passed");
+}
+
 /* Packets go out on every outgoing radio, preceded by a selection; a radio
  * set not to transmit stays silent. */
 static void transmit(void) {
@@ -724,6 +764,8 @@ int main(int argc, char **argv) {
     configure();
   else if (!strcmp(argv[1], "stats"))
     stats();
+  else if (!strcmp(argv[1], "station_id"))
+    station_id();
   else if (!strcmp(argv[1], "transmit"))
     transmit();
   else if (!strcmp(argv[1], "receive"))

@@ -854,8 +854,11 @@ which is almost certainly a slip; here 2.0 is accepted).
 
 A radio is in use when its section sets `interface_enabled = yes` or when the
 interface itself says `enabled = yes`, as in the reference. `outgoing = no` on a
-radio stops it transmitting; `id_callsign`/`id_interval` apply to every radio but
-each keeps its own timer (the reference shares one).
+radio stops it transmitting; `id_callsign`/`id_interval` run one timer for the device, as the reference does:
+the first ordinary transmission of any radio starts it, and when it runs out the
+call sign is sent on every radio that is up, **one set not to transmit
+(`outgoing = no`) included**. Leave `id_callsign` unset if such a radio must
+never transmit (`reticulum_rnode_multi_station_id`).
 
 Evidence: host tests with a pty device emulator (configuration of two radios of
 different types with the select frame before each command, transmit only on
