@@ -694,6 +694,7 @@ static void reference_tool(const char *python, const char *reference,
     CHECK(dup2(fds[1], STDOUT_FILENO) >= 0 && dup2(fds[1], STDERR_FILENO) >= 0);
     close(fds[1]);
     CHECK(!setenv("PYTHONPATH", reference, 1));
+    CHECK(!setenv("PYTHONUNBUFFERED", "1", 1)); /* so that a tool that hangs has shown how far it got */
     execv(python, argv);
     _exit(127);
   }
@@ -710,8 +711,13 @@ static void reference_tool(const char *python, const char *reference,
       CHECK(used < size - 1);
     }
   }
-  CHECK(tries < 300);
   out[used] = 0;
+  if (tries >= 300) {
+    fprintf(stderr, "%s did not finish; its output so far:\n%s\n", module, out);
+    (void)kill(child, SIGKILL);
+    (void)reap(child, &status);
+  }
+  CHECK(tries < 300);
   close(fds[0]);
   CHECK(reap(child, &status) == child);
   if (!WIFEXITED(status) || WEXITSTATUS(status)) {
@@ -2775,12 +2781,122 @@ static void backbone(const char *exe, const char *reference,
 /* The reference's rnstatus and rnpath manage a remote transport instance over
  * rnstransport.remote.management; the daemon must serve them, to the
  * allow-listed identity only. */
+/* A TCP relay that holds every byte for RELAY_DELAY_MS each way, as a network would. On one machine this node
+ * answers within a millisecond, which the reference's tools are not ready for: rnstatus and rnpath register the
+ * "link established" callback after sending the link request (and then wait for ever), and Link.request() records
+ * that it is waiting only after sending the request (and drops a reply that came first). */
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+#define RELAY_DELAY_MS 100u
+#define RELAY_PAIRS 8
+#define RELAY_CHUNKS 64
+typedef struct relay_way {
+  struct {
+    uint64_t due;
+    size_t size, sent;
+    uint8_t data[2048];
+  } chunk[RELAY_CHUNKS];
+  unsigned head, count;
+  int closed; /* the source has ended: close once all is passed on */
+} relay_way;
+static void relay_run(int listener, unsigned target) {
+  static relay_way ways[RELAY_PAIRS][2];
+  int fd[RELAY_PAIRS][2];
+  const pid_t parent = getppid();
+  unsigned i, d;
+  for (i = 0; i < RELAY_PAIRS; ++i)
+    fd[i][0] = fd[i][1] = -1;
+  while (getppid() == parent) {
+    struct pollfd p[1 + 2 * RELAY_PAIRS];
+    uint64_t now = now_ms();
+    p[0].fd = listener;
+    p[0].events = POLLIN;
+    for (i = 0; i < RELAY_PAIRS; ++i)
+      for (d = 0; d < 2; ++d) {
+        p[1 + 2 * i + d].fd = fd[i][d] >= 0 && !ways[i][d].closed && ways[i][d].count < RELAY_CHUNKS ? fd[i][d] : -1;
+        p[1 + 2 * i + d].events = POLLIN;
+        p[1 + 2 * i + d].revents = 0;
+      }
+    if (poll(p, 1 + 2 * RELAY_PAIRS, 5) < 0)
+      continue;
+    if (p[0].revents & POLLIN) {
+      int in = accept(listener, NULL, NULL);
+      for (i = 0; i < RELAY_PAIRS && fd[i][0] >= 0; ++i)
+        ;
+      if (in >= 0 && i < RELAY_PAIRS) {
+        memset(ways[i], 0, sizeof(ways[i]));
+        fd[i][0] = in;
+        fd[i][1] = tcp_connect(target);
+      } else if (in >= 0)
+        close(in);
+      continue;
+    }
+    now = now_ms();
+    for (i = 0; i < RELAY_PAIRS; ++i) {
+      if (fd[i][0] < 0)
+        continue;
+      for (d = 0; d < 2; ++d) { /* read from fd[i][d], later write to the other */
+        relay_way *w = &ways[i][d];
+        if (p[1 + 2 * i + d].revents & (POLLIN | POLLHUP | POLLERR)) {
+          unsigned at = (w->head + w->count) % RELAY_CHUNKS;
+          ssize_t n = read(fd[i][d], w->chunk[at].data, sizeof(w->chunk[at].data));
+          if (n > 0) {
+            w->chunk[at].size = (size_t)n;
+            w->chunk[at].sent = 0;
+            w->chunk[at].due = now + RELAY_DELAY_MS;
+            ++w->count;
+          } else
+            w->closed = 1;
+        }
+        while (w->count && w->chunk[w->head].due <= now) {
+          ssize_t n = send(fd[i][!d], w->chunk[w->head].data + w->chunk[w->head].sent,
+                           w->chunk[w->head].size - w->chunk[w->head].sent, MSG_NOSIGNAL);
+          if (n < 0) {
+            w->count = 0;
+            w->closed = 1;
+            break;
+          }
+          w->chunk[w->head].sent += (size_t)n;
+          if (w->chunk[w->head].sent == w->chunk[w->head].size) {
+            w->head = (w->head + 1) % RELAY_CHUNKS;
+            --w->count;
+          }
+        }
+      }
+      if ((ways[i][0].closed && !ways[i][0].count) || (ways[i][1].closed && !ways[i][1].count)) {
+        close(fd[i][0]);
+        close(fd[i][1]);
+        fd[i][0] = fd[i][1] = -1;
+      }
+    }
+  }
+  _exit(0);
+}
+static pid_t start_relay(unsigned port, unsigned target) {
+  struct sockaddr_in addr;
+  int listener = socket(AF_INET, SOCK_STREAM, 0), on = 1;
+  pid_t child;
+  CHECK(listener >= 0 && !setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)));
+  memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = htons((uint16_t)port);
+  CHECK(!bind(listener, (struct sockaddr *)&addr, sizeof(addr)) && !listen(listener, RELAY_PAIRS));
+  child = fork();
+  CHECK(child >= 0);
+  if (!child)
+    relay_run(listener, target);
+  close(listener);
+  return child;
+}
 static void remote_management_reference(const char *exe, const char *reference,
                                         const char *python) {
   char dir[] = "/tmp/rnc-mgmt-ref-XXXXXX", rdir[256], rcfg[256], rid[256],
        cfg[256], key[256], admin[256], text[1024], out[16384], daemon[33],
        hash[33], port_text[16];
-  unsigned port = unused_port();
+  unsigned port = unused_port(), relay_port = unused_port();
+  pid_t relay;
   int fd;
   char *c;
   pid_t p;
@@ -2806,7 +2922,7 @@ static void remote_management_reference(const char *exe, const char *reference,
                  "[reticulum]\nenable_transport = False\nshare_instance = "
                  "No\n[interfaces]\n[[Daemon]]\ntype = TCPClientInterface\n"
                  "enabled = yes\ntarget_host = 127.0.0.1\ntarget_port = %u\n",
-                 port) > 0);
+                 relay_port) > 0);
   config_file(rcfg, text);
   CHECK(snprintf(text, sizeof(text),
                  "[reticulum]\nenable_transport = No\nshare_instance = No\n"
@@ -2818,6 +2934,7 @@ static void remote_management_reference(const char *exe, const char *reference,
   config_file(cfg, text);
   p = start(exe, cfg, key, admin, &fd);
   ready_line(fd, daemon);
+  relay = start_relay(relay_port, port); /* the reference's tools reach the node over a link with latency */
   {
     char *status[] = {"--config", rdir, "-R", daemon, "-i", rid,
                       "-w",       "20", NULL};
@@ -2875,6 +2992,8 @@ static void remote_management_reference(const char *exe, const char *reference,
     if (!list_ok)
       fprintf(stderr, "rnpath -p output:\n%s\n", out);
     close(feed);
+    (void)kill(relay, SIGKILL);
+    (void)reap(relay, NULL);
     stop(p, fd); /* never leave the daemon holding the test's pipes */
     CHECK(status_ok && table_ok && list_ok);
   }
