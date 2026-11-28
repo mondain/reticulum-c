@@ -974,6 +974,27 @@ static void print_radio(const val *f) {
     printf("    Ch. Load  : %s%% (15s), %s%% (1h)\n", a, b);
   }
 }
+/* A Weave switch and its endpoints, as rnstatus shows them. */
+static void print_weave(const val *f) {
+  const val *v = map_get(f, "cpu_load");
+  static const char *const keys[] = {"switch_id", "endpoint_id", "via_switch_id"};
+  static const char *const labels[] = {"    Switch ID : ", "    Endpoint  : ", "    Via       : "};
+  char a[32];
+  size_t i;
+  if (v && (v->type == V_INT || v->type == V_UINT)) {
+    printf("    CPU load  : %.0f %%\n", as_double(v));
+    percent_text(as_double(map_get(f, "mem_load")), a, sizeof(a));
+    printf("    Mem usage : %s %%\n", a);
+  }
+  for (i = 0; i < 3; ++i) {
+    v = map_get(f, keys[i]);
+    if (!v || (v->type != V_STR && i < 2))
+      continue;
+    fputs(labels[i], stdout);
+    print_str(v, "Unknown");
+    putchar('\n');
+  }
+}
 static void print_ingress(const val *f, const status_parts *parts) {
   const val *v = map_get(f, "blocked_ips");
   uint64_t n;
@@ -1256,6 +1277,7 @@ static int cmd_status(int argc, char **argv) {
              as_double(map_get(f, "snr")), as_double(map_get(f, "q")));
     }
     print_radio(f);
+    print_weave(f);
     v = map_get(f, "clients");
     if (v && v->type == V_UINT) {
       if (map_get(f, "i2p_connectable"))

@@ -867,6 +867,10 @@ unmodified reference's `RNodeMultiInterface` and this host drive the same
 emulator and must send every radio the same commands with the same values.
 Not tested on real hardware.
 
+Status: each radio reports its settings as the device reads them back, and its
+airtime and channel load; the multi firmware's report is the single radio's
+first eight bytes, without signal or noise levels (`reticulum_rnode_multi_stats`).
+
 ## Weave (`feature/weave`)
 
 `WeaveInterface` (host kind `RNC_HOST_WEAVE`, daemon `type = WeaveInterface`,
@@ -902,6 +906,11 @@ daemon tests, and a differential test in which the unmodified reference's
 from an endpoint and sends its own announce to it. The tests fail when the
 duplicate window, the signature check, the peer timeout or the endpoint in the
 command is removed. Not tested on real hardware.
+
+Status: the switch's CPU and memory load, the switch id, the endpoint id it gave
+this host, and for each peer the switch it is reached through, under the
+reference's names. `reticulum-c-ctl status` and the reference's `rnstatus` show
+them (checked against the emulated switch, not hardware).
 
 ## rngit: git over Reticulum
 

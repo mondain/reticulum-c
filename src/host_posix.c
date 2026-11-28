@@ -660,6 +660,10 @@ static void rnode_stats_clear(rnc_host_status *s) {
   s->noise_floor = s->interference = s->last_interference = s->temperature = 0;
   s->last_interference_time = 0;
   s->battery_state = s->battery_percent = 0;
+  s->reported_settings = 0;
+  s->reported_frequency = s->reported_bandwidth = 0;
+  s->reported_tx_power = 0;
+  s->reported_spreading_factor = s->reported_coding_rate = 0;
 }
 static void disconnect_interface(rnc_host *h, host_interface *f, int error) {
   int was_connecting = f->connecting || f->connect_failed;
@@ -3177,14 +3181,17 @@ static int rnode_report(host_interface *f, uint8_t command, const uint8_t *raw,
     f->status.snr = (float)snr;
     f->status.quality = (float)(q > 100.0 ? 100.0 : q < 0.0 ? 0.0 : q);
     f->status.has_signal = 1;
-  } else if (command == 0x25 && n >= 11) {
-    /* airtime and channel load, short and long; current RSSI; noise floor; interference (0xff: none) */
+  } else if (command == 0x25 && (n >= 11 || (f->multi_sub && n >= 8))) {
+    /* airtime and channel load, short and long; then, from a single radio only, the current RSSI, the noise floor
+     * and interference (0xff: none). A multi device's radios send the first eight bytes. */
     rnc_host_status *s = &f->status;
     s->airtime_short = hundredths(raw);
     s->airtime_long = hundredths(raw + 2);
     s->channel_load_short = hundredths(raw + 4);
     s->channel_load_long = hundredths(raw + 6);
     s->has_channel_stats = 1;
+    if (n < 11)
+      return 1;
     s->noise_floor = (int)raw[9] - 157;
     s->has_noise_floor = 1;
     s->has_interference = raw[10] != 0xff;
@@ -3202,6 +3209,23 @@ static int rnode_report(host_interface *f, uint8_t command, const uint8_t *raw,
     f->status.temperature = f->status.has_temperature ? temperature : 0;
   } else if (command >= 1 && command <= 6) {
     uint8_t expected[4];
+    /* what the radio says it is set to, kept whether or not it is what was asked for */
+    if ((command == 1 || command == 2) && n == 4) {
+      const uint32_t v = ((uint32_t)raw[0] << 24) | ((uint32_t)raw[1] << 16) | ((uint32_t)raw[2] << 8) | raw[3];
+      if (command == 1)
+        f->status.reported_frequency = v;
+      else
+        f->status.reported_bandwidth = v;
+      f->status.reported_settings |= command == 1 ? 1u : 2u;
+    } else if (command >= 3 && command <= 5 && n == 1) {
+      if (command == 3)
+        f->status.reported_tx_power = raw[0];
+      else if (command == 4)
+        f->status.reported_spreading_factor = raw[0];
+      else
+        f->status.reported_coding_rate = raw[0];
+      f->status.reported_settings |= 1u << (command - 1);
+    }
     size_t expected_size = 1;
     switch (command) {
     case 1:
@@ -3423,7 +3447,10 @@ enum {
 enum {
   WEAVE_EVT_CONNECTION = 0x3002,
   WEAVE_EVT_HOST_ENDPOINT = 0x3003,
-  WEAVE_EVT_EP_ALIVE = 0x3102
+  WEAVE_EVT_EP_ALIVE = 0x3102,
+  WEAVE_EVT_EP_VIA = 0x3104,
+  WEAVE_EVT_STAT_CPU = 0xE003,
+  WEAVE_EVT_STAT_MEMORY = 0xE005
 };
 static rnc_result weave_send(host_interface *f, const uint8_t dest[4],
                              uint8_t type, const uint8_t *body, size_t size) {
@@ -3573,14 +3600,40 @@ static void weave_event(rnc_host *h, host_interface *dev, unsigned event,
       dev->weave_deadline = 0;
       dev->status.online = 1;
       dev->status.last_errno = 0;
+      memcpy(dev->status.weave_switch_id, dev->weave_remote, 4);
+      dev->status.has_weave_switch_id = 1;
       rnc_logf(RNC_LOG_INFO, "host", "%s: connected to Weave switch %02x%02x%02x%02x",
                dev->status.name, dev->weave_remote[0], dev->weave_remote[1],
                dev->weave_remote[2], dev->weave_remote[3]);
     }
     break;
   case WEAVE_EVT_HOST_ENDPOINT:
-    if (size == 8)
+    if (size == 8) {
       memcpy(dev->weave_endpoint, data, 8);
+      memcpy(dev->status.weave_endpoint_id, data, 8);
+      dev->status.has_weave_endpoint_id = 1;
+    }
+    break;
+  case WEAVE_EVT_EP_VIA:
+    if (size == 12) { /* an endpoint, and the switch it is reached through */
+      host_interface *peer = weave_find(h, dev, data);
+      if (peer) {
+        memcpy(peer->status.weave_via, data + 8, 4);
+        peer->status.has_weave_via = 1;
+      }
+    }
+    break;
+  case WEAVE_EVT_STAT_CPU:
+    if (size >= 1)
+      dev->status.weave_cpu_load = data[0];
+    break;
+  case WEAVE_EVT_STAT_MEMORY:
+    if (size == 8) { /* bytes free, bytes in all */
+      const double free_ = (double)(((uint32_t)data[0] << 24) | ((uint32_t)data[1] << 16) | ((uint32_t)data[2] << 8) | data[3]);
+      const double total = (double)(((uint32_t)data[4] << 24) | ((uint32_t)data[5] << 16) | ((uint32_t)data[6] << 8) | data[7]);
+      if (total > 0.0 && free_ <= total)
+        dev->status.weave_memory_load = (double)(long)((total - free_) / total * 10000.0 + 0.5) / 100.0;
+    }
     break;
   case WEAVE_EVT_EP_ALIVE:
     if (size == 8)

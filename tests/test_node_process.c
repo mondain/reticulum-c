@@ -3884,6 +3884,15 @@ static void radio_status(const char *exe, const char *ctl, const char *reference
       CHECK(0);
     }
   CHECK(ctl_run(ctl, out, sizeof(out), "status", "-j", "--config", cfg, NULL) == 0);
+  { /* the radio's settings as it reports them, under the reference's names */
+    static const char *const settings[] = {"\"frequency\": 915000000", "\"bandwidth\": 125000", "\"txpower\": 2",
+                                           "\"sf\": 8", "\"cr\": 5"};
+    for (i = 0; i < sizeof(settings) / sizeof(*settings); ++i)
+      if (!strstr(out, settings[i])) {
+        fprintf(stderr, "missing %s in:\n%s\n", settings[i], out);
+        CHECK(0);
+      }
+  }
   CHECK(strstr(out, "\"airtime_short\"") && strstr(out, "\"channel_load_long\"") && strstr(out, "\"noise_floor\"") &&
         strstr(out, "\"interference\"") && strstr(out, "\"cpu_temp\"") && strstr(out, "\"battery_percent\"") &&
         strstr(out, "\"signal_quality\""));

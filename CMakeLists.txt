@@ -530,7 +530,7 @@ if(UNIX AND RNC_BUILD_HOST AND RNC_HAVE_OPENSSL)
             PROPERTIES LABELS network TIMEOUT 30)
         add_executable(test_rnode_multi tests/test_rnode_multi.c)
         target_link_libraries(test_rnode_multi PRIVATE reticulum_c_host OpenSSL::Crypto)
-        foreach(case configure transmit receive refusals)
+        foreach(case configure transmit receive refusals stats)
             add_test(NAME reticulum_rnode_multi_${case} COMMAND test_rnode_multi ${case})
             set_tests_properties(reticulum_rnode_multi_${case} PROPERTIES LABELS pty TIMEOUT 60)
         endforeach()
@@ -540,11 +540,14 @@ if(UNIX AND RNC_BUILD_HOST AND RNC_HAVE_OPENSSL)
         endif()
         add_executable(test_weave tests/test_weave.c)
         target_link_libraries(test_weave PRIVATE reticulum_c_host OpenSSL::Crypto)
-        foreach(case handshake silent endpoints receive transmit refusals)
+        foreach(case handshake silent endpoints receive transmit refusals status)
             add_test(NAME reticulum_weave_${case} COMMAND test_weave ${case})
             set_tests_properties(reticulum_weave_${case} PROPERTIES LABELS pty TIMEOUT 60)
         endforeach()
         if(RNC_BUILD_EXAMPLES)
+            add_test(NAME reticulum_weave_daemon_status COMMAND test_weave daemon_status
+                $<TARGET_FILE:reticulum-c-node> $<TARGET_FILE:reticulum-c-ctl>)
+            set_tests_properties(reticulum_weave_daemon_status PROPERTIES LABELS "network;pty" TIMEOUT 120)
             add_test(NAME reticulum_weave_daemon COMMAND test_weave daemon $<TARGET_FILE:reticulum-c-node>)
             set_tests_properties(reticulum_weave_daemon PROPERTIES LABELS pty TIMEOUT 60)
         endif()
@@ -888,6 +891,12 @@ if(UNIX AND RNC_BUILD_HOST AND RNC_HAVE_OPENSSL)
                     $<TARGET_FILE:test_rnode_multi> reference ${Python3_EXECUTABLE} "${RNC_REFERENCE_DIR}")
                 set_tests_properties(reticulum_rnode_multi_reference
                     PROPERTIES LABELS "reticulum_interop;pty" TIMEOUT 120)
+                add_test(NAME reticulum_weave_daemon_status_rns COMMAND ${CMAKE_COMMAND} -E env
+                    "PYTHONPATH=${RNC_REFERENCE_DIR}:${RNC_INTEROP_PYTHONPATH}"
+                    $<TARGET_FILE:test_weave> daemon_status $<TARGET_FILE:reticulum-c-node>
+                    $<TARGET_FILE:reticulum-c-ctl> ${Python3_EXECUTABLE} "${RNC_REFERENCE_DIR}")
+                set_tests_properties(reticulum_weave_daemon_status_rns
+                    PROPERTIES LABELS "reticulum_interop;network;pty" TIMEOUT 120)
                 add_test(NAME reticulum_weave_reference COMMAND
                     $<TARGET_FILE:test_weave> reference ${Python3_EXECUTABLE} "${RNC_REFERENCE_DIR}")
                 set_tests_properties(reticulum_weave_reference

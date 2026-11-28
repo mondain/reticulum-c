@@ -226,6 +226,17 @@ typedef struct rnc_host_status {
   size_t queued_announces; /* announces waiting for the interface's announce bandwidth cap */
   /* the configured per destination announce rate limit (seconds, violations); target 0: none */
   uint32_t announce_rate_target, announce_rate_grace, announce_rate_penalty;
+  /* RNODE and RNode Multi radios: the settings the device reported back. reported_settings has a bit for each:
+   * 1 frequency, 2 bandwidth, 4 transmit power, 8 spreading factor, 16 coding rate. */
+  unsigned reported_settings;
+  uint32_t reported_frequency, reported_bandwidth;
+  int reported_tx_power;
+  unsigned reported_spreading_factor, reported_coding_rate;
+  /* WEAVE: of the switch, its load and the ids it and we go by; of an endpoint, the switch it is reached through. */
+  unsigned weave_cpu_load;   /* percent */
+  double weave_memory_load;  /* percent */
+  int has_weave_switch_id, has_weave_endpoint_id, has_weave_via;
+  uint8_t weave_switch_id[4], weave_endpoint_id[8], weave_via[4];
   char i2p_b32[56];   /* I2P: this node's b32 address, without ".b32.i2p" */
   int i2p_connectable; /* I2P: others may connect in */
   int i2p_accepted;    /* an I2P stream: opened from outside, not dialled by us */

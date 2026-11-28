@@ -1288,6 +1288,10 @@ static void rnode_stats_test(void) {
       break;
   }
   CHECK(status.radio_ready);
+  /* the settings as the radio reports them back: this one's frequency reads 50 Hz high, within what is accepted */
+  CHECK(status.reported_settings == 0x1f && status.reported_frequency == 915000050 &&
+        status.reported_bandwidth == 125000 && status.reported_tx_power == 10 &&
+        status.reported_spreading_factor == sf && status.reported_coding_rate == 5);
   /* nothing is known until the radio says so */
   CHECK(!status.has_channel_stats && !status.has_noise_floor && !status.has_interference &&
         !status.has_temperature && status.battery_state == 0 && status.battery_percent == 0);
