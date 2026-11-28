@@ -298,6 +298,38 @@ static void configure(void) {
   puts("rnode multi configure test passed");
 }
 
+/* What each radio reports belongs to that radio: its settings, and airtime and channel load in the multi firmware's
+ * eight byte form, which has no signal or noise levels. */
+static void stats(void) {
+  static const uint8_t types[2] = {0x00, 0x00};
+  /* airtime 1.92 % and 0.45 %, channel load 50 % and 2.5 % */
+  static const uint8_t chtm[8] = {0x00, 0xc0, 0x00, 45, 0x13, 0x88, 0x00, 250};
+  rnc_host_subradio subs[2];
+  rnc_host_config c;
+  rnc_host_status st[4];
+  rig r;
+  subs[0] = sub("A", 0, 915000000, 125000, 10, 7, 5);
+  subs[1] = sub("B", 1, 868000000, 250000, 12, 9, 6);
+  rig_start(&r, 1, 1, 74, types, 2);
+  c = multi_config(ptsname(r.e.master), subs, 2);
+  CHECK(rnc_host_add(r.host, 1, &c) == RNC_OK);
+  rig_run(&r, 2000);
+  emu_select(&r.e, 1);
+  emu_write(&r.e, 0x25, chtm, sizeof(chtm));
+  rig_run(&r, 200);
+  CHECK(children(&r, st, 4) == 2);
+  CHECK(!st[0].has_channel_stats);
+  CHECK(st[1].has_channel_stats && st[1].airtime_short > 1.9199 && st[1].airtime_short < 1.9201 &&
+        st[1].channel_load_short == 50.0 && st[1].channel_load_long == 2.5 && !st[1].has_noise_floor &&
+        !st[1].has_interference);
+  CHECK(st[0].reported_settings == 0x1f && st[0].reported_frequency == 915000050 && /* 50 Hz high, as it reads */
+         st[0].reported_coding_rate == 5);
+  CHECK(st[1].reported_settings == 0x1f && st[1].reported_frequency == 868000050 &&
+        st[1].reported_bandwidth == 250000 && st[1].reported_tx_power == 12 && st[1].reported_spreading_factor == 9);
+  rig_stop(&r);
+  puts("rnode multi statistics test passed");
+}
+
 /* Packets go out on every outgoing radio, preceded by a selection; a radio
  * set not to transmit stays silent. */
 static void transmit(void) {
@@ -690,6 +722,8 @@ int main(int argc, char **argv) {
     return 2;
   if (!strcmp(argv[1], "configure"))
     configure();
+  else if (!strcmp(argv[1], "stats"))
+    stats();
   else if (!strcmp(argv[1], "transmit"))
     transmit();
   else if (!strcmp(argv[1], "receive"))

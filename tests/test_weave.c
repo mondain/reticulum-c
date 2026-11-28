@@ -324,6 +324,51 @@ static void endpoints(void) {
   puts("weave endpoints test passed");
 }
 
+enum { ET_STAT_CPU = 0xE003, ET_STAT_MEMORY = 0xE005 };
+/* 37 % CPU; 750000 of 1000000 bytes free, so 25 % used */
+static void emu_load(emu *e) {
+  static const uint8_t cpu[1] = {37};
+  static const uint8_t memory[8] = {0x00, 0x0b, 0x71, 0xb0, 0x00, 0x0f, 0x42, 0x40};
+  emu_event(e, ET_STAT_CPU, cpu, sizeof(cpu));
+  emu_event(e, ET_STAT_MEMORY, memory, sizeof(memory));
+}
+static void emu_via(emu *e, const uint8_t endpoint[8]) {
+  uint8_t via[12];
+  memcpy(via, endpoint, 8);
+  memcpy(via + 8, "\1\2\3\4", 4);
+  emu_event(e, ET_PROTO_WEAVE_EP_VIA, via, 12);
+}
+
+/* What the reference reports of a switch and its endpoints: load, its own id, the endpoint id it gave us, and the
+ * switch an endpoint is reached through. */
+static void status(void) {
+  static const uint8_t host_endpoint[8] = {0xe0, 1, 2, 3, 4, 5, 6, 7};
+  rnc_host_config c;
+  rnc_host_status dev, st[4];
+  rig r;
+  rig_start(&r, 1);
+  c = weave_config(ptsname(r.e.master));
+  CHECK(rnc_host_add(r.host, 1, &c) == RNC_OK);
+  rig_run(&r, 1000);
+  CHECK(rnc_host_get_status(r.host, 1, &dev) == RNC_OK && dev.online);
+  CHECK(dev.has_weave_switch_id && !memcmp(dev.weave_switch_id, r.e.sw, 4));
+  CHECK(dev.has_weave_endpoint_id && !memcmp(dev.weave_endpoint_id, host_endpoint, 8));
+  CHECK(dev.weave_cpu_load == 0 && dev.weave_memory_load == 0.0); /* the reference's values before any report */
+  emu_load(&r.e);
+  emu_alive(&r.e, EP_A);
+  emu_alive(&r.e, EP_B);
+  rig_run(&r, 200);
+  emu_via(&r.e, EP_B);
+  rig_run(&r, 200);
+  CHECK(rnc_host_get_status(r.host, 1, &dev) == RNC_OK);
+  CHECK(dev.weave_cpu_load == 37 && dev.weave_memory_load == 25.0);
+  CHECK(peers(&r, st, 4) == 2);
+  CHECK(!st[0].has_weave_via && !st[0].has_weave_switch_id && !st[0].has_weave_endpoint_id);
+  CHECK(st[1].has_weave_via && !memcmp(st[1].weave_via, "\1\2\3\4", 4));
+  rig_stop(&r);
+  puts("weave status test passed");
+}
+
 static size_t make_announce(rig *r, uint8_t seed, uint8_t *raw) {
   uint8_t key[64] = {0};
   rnc_identity other;
@@ -541,6 +586,122 @@ static int check_config(const char *exe, const char *path, const char *text) {
 }
 /* The daemon reads a WeaveInterface section, performs the handshake, and shows
  * the device and its endpoint peers. */
+/* Runs a program while the emulated switch keeps talking; its output is returned. */
+static void run_beside(rig *r, char *const argv[], const char *pythonpath, char *out, size_t capacity) {
+  int fds[2], status_;
+  pid_t child;
+  size_t used = 0;
+  unsigned i;
+  CHECK(!pipe(fds) && !fcntl(fds[0], F_SETFL, O_NONBLOCK));
+  child = fork();
+  CHECK(child >= 0);
+  if (!child) {
+    close(fds[0]);
+    (void)dup2(fds[1], STDOUT_FILENO);
+    (void)dup2(fds[1], STDERR_FILENO);
+    if (pythonpath)
+      (void)setenv("PYTHONPATH", pythonpath, 1);
+    execv(argv[0], argv);
+    _exit(127);
+  }
+  close(fds[1]);
+  for (i = 0; i < 3000; ++i) {
+    struct timespec ts = {0, 10000000};
+    ssize_t n = read(fds[0], out + used, capacity - 1 - used);
+    emu_drain(&r->e);
+    if (!n)
+      break;
+    if (n > 0)
+      used += (size_t)n;
+    else
+      nanosleep(&ts, NULL);
+  }
+  if (i == 3000)
+    kill(child, SIGKILL);
+  out[used] = 0;
+  close(fds[0]);
+  waitpid(child, &status_, 0);
+}
+static void expect_line(const char *text, const char *want, const char *who) {
+  if (!strstr(text, want)) {
+    fprintf(stderr, "%s lacks \"%s\":\n%s\n", who, want, text);
+    CHECK(0);
+  }
+}
+/* The daemon with a switch: reticulum-c-ctl, and the reference's rnstatus, show what the switch reports. */
+static void daemon_status(const char *exe, const char *ctl, const char *python, const char *reference_dir) {
+  static const char *const wanted[] = {"    CPU load  : 37 %", "    Mem usage : 25.0 %", "    Switch ID : ",
+                                       "    Endpoint  : e0:01:02:03:04:05:06:07", "    Via       : 01:02:03:04",
+                                       "    Via       : Unknown"};
+  char dir[] = "/tmp/rnc-weave-status-XXXXXX", cfg[300], key[300], admin[300], rdir[300], rcfg[320], text[1200],
+       out[8192], want[64];
+  unsigned data = (unsigned)(20000 + getpid() % 20000), control = data + 1, i, tries;
+  rig r;
+  pid_t p;
+  FILE *f;
+  CHECK(mkdtemp(dir));
+  snprintf(cfg, sizeof(cfg), "%s/config", dir);
+  snprintf(key, sizeof(key), "%s/identity", dir);
+  snprintf(admin, sizeof(admin), "%s/admin", dir);
+  rig_start(&r, 1);
+  snprintf(text, sizeof(text),
+           "[reticulum]\nshare_instance = Yes\nshared_instance_type = tcp\nshared_instance_port = %u\n"
+           "instance_control_port = %u\nrpc_key = %s\n[interfaces]\n[[Weave]]\ntype = WeaveInterface\nport = %s\n",
+           data, control, "8f3c2a1d9e4b7c60a5d1f2837b6e49c0d4a8b1e2f3c5d7a9012b3c4d5e6f7081", ptsname(r.e.master));
+  f = fopen(cfg, "w");
+  CHECK(f && fputs(text, f) >= 0 && !fclose(f));
+  p = fork();
+  CHECK(p >= 0);
+  if (!p) {
+    int devnull = open("/dev/null", O_WRONLY);
+    if (devnull >= 0)
+      (void)dup2(devnull, STDOUT_FILENO);
+    execl(exe, exe, "--config", cfg, "--identity", key, "--admin", admin, (char *)NULL);
+    _exit(127);
+  }
+  for (i = 0; i < 600 && !r.e.connected; ++i) {
+    struct timespec ts = {0, 10000000};
+    emu_drain(&r.e);
+    nanosleep(&ts, NULL);
+  }
+  CHECK(r.e.connected);
+  out[0] = 0;
+  for (tries = 0; tries < 50 && !(strstr(out, "CPU load  : 37") && strstr(out, "Via       : 01")); ++tries) {
+    char *args[] = {(char *)ctl, "status", "--config", cfg, NULL};
+    emu_load(&r.e);
+    emu_alive(&r.e, EP_A);
+    emu_alive(&r.e, EP_B);
+    emu_via(&r.e, EP_B);
+    run_beside(&r, args, NULL, out, sizeof(out));
+  }
+  for (i = 0; i < sizeof(wanted) / sizeof(*wanted); ++i)
+    expect_line(out, wanted[i], "reticulum-c-ctl");
+  snprintf(want, sizeof(want), "    Switch ID : %02x:%02x:%02x:%02x", r.e.sw[0], r.e.sw[1], r.e.sw[2], r.e.sw[3]);
+  expect_line(out, want, "reticulum-c-ctl");
+  if (reference_dir) {
+    char *args[] = {(char *)python, "-m", "RNS.Utilities.rnstatus", "--config", rdir, "-a", NULL};
+    snprintf(rdir, sizeof(rdir), "%s/client", dir);
+    snprintf(rcfg, sizeof(rcfg), "%s/config", rdir);
+    CHECK(!mkdir(rdir, 0700));
+    snprintf(text, sizeof(text),
+             "[reticulum]\nshare_instance = Yes\nshared_instance_type = tcp\nshared_instance_port = %u\n"
+             "instance_control_port = %u\nrpc_key = %s\n[interfaces]\n",
+             data, control, "8f3c2a1d9e4b7c60a5d1f2837b6e49c0d4a8b1e2f3c5d7a9012b3c4d5e6f7081");
+    f = fopen(rcfg, "w");
+    CHECK(f && fputs(text, f) >= 0 && !fclose(f));
+    emu_alive(&r.e, EP_A);
+    emu_alive(&r.e, EP_B);
+    run_beside(&r, args, reference_dir, out, sizeof(out));
+    for (i = 0; i < sizeof(wanted) / sizeof(*wanted); ++i)
+      expect_line(out, wanted[i], "the reference");
+    expect_line(out, want, "the reference");
+  }
+  kill(p, SIGKILL);
+  waitpid(p, NULL, 0);
+  rig_stop(&r);
+  puts("weave daemon status test passed");
+}
+
 static void daemon_config(const char *exe) {
   char dir[] = "/tmp/rnc-weave-daemon-XXXXXX", cfg[300], key[300], admin[300],
        text[1024], reply[2048];
@@ -646,6 +807,10 @@ int main(int argc, char **argv) {
     handshake();
   else if (!strcmp(argv[1], "silent"))
     silent();
+  else if (!strcmp(argv[1], "status"))
+    status();
+  else if (!strcmp(argv[1], "daemon_status") && (argc == 4 || argc == 6))
+    daemon_status(argv[2], argv[3], argc == 6 ? argv[4] : NULL, argc == 6 ? argv[5] : NULL);
   else if (!strcmp(argv[1], "endpoints"))
     endpoints();
   else if (!strcmp(argv[1], "receive"))

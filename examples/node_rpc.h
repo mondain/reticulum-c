@@ -301,6 +301,48 @@ static size_t i2p_endpoints(rnc_host *h, uint32_t parent) {
       ++count;
   return count;
 }
+/* The reference's keys for a radio's settings as it reports them (nil until it has). */
+static size_t setting_pairs(const rnc_host_status *s) { return s->kind == RNC_HOST_RNODE ? 5u : 0u; }
+static void write_settings(rnc_rpc_writer *w, const rnc_host_status *s) {
+  static const char *keys[] = {"frequency", "bandwidth", "txpower", "sf", "cr"};
+  const int64_t values[] = {(int64_t)s->reported_frequency, (int64_t)s->reported_bandwidth, s->reported_tx_power,
+                            (int64_t)s->reported_spreading_factor, (int64_t)s->reported_coding_rate};
+  size_t i;
+  if (s->kind != RNC_HOST_RNODE)
+    return;
+  for (i = 0; i < 5; ++i)
+    if (s->reported_settings & (1u << i))
+      key_int(w, keys[i], values[i]);
+    else
+      key_nil(w, keys[i]);
+}
+/* A Weave switch's keys, and its endpoints'. Ids are written as the reference writes them, "aa:bb:cc:dd". */
+static size_t weave_pairs(const rnc_host_status *s) {
+  return s->kind != RNC_HOST_WEAVE ? 0u : s->parent_id ? 1u : 4u;
+}
+static void key_hex_colons(rnc_rpc_writer *w, const char *key, const uint8_t *data, size_t size, int has) {
+  char text[3 * 8];
+  size_t i;
+  if (!has) {
+    key_nil(w, key);
+    return;
+  }
+  for (i = 0; i < size && i < 8; ++i)
+    (void)snprintf(text + 3 * i, sizeof(text) - 3 * i, "%02x%s", data[i], i + 1 < size ? ":" : "");
+  key_string(w, key, text);
+}
+static void write_weave(rnc_rpc_writer *w, const rnc_host_status *s) {
+  if (s->kind != RNC_HOST_WEAVE)
+    return;
+  if (s->parent_id) {
+    key_hex_colons(w, "via_switch_id", s->weave_via, 4, s->has_weave_via);
+    return;
+  }
+  key_uint(w, "cpu_load", s->weave_cpu_load);
+  key_real(w, "mem_load", s->weave_memory_load);
+  key_hex_colons(w, "switch_id", s->weave_switch_id, 4, s->has_weave_switch_id);
+  key_hex_colons(w, "endpoint_id", s->weave_endpoint_id, 8, s->has_weave_endpoint_id);
+}
 static void interface_stats(rnc_rpc_writer *w, rnc_host *h, const rnc_node *node,
                             const rnc_host_status *s) {
   uint64_t filtered = 0;
@@ -319,7 +361,7 @@ static void interface_stats(rnc_rpc_writer *w, rnc_host *h, const rnc_node *node
     memset(&peer, 0, sizeof(peer));
   (void)rnc_rpc_write_map(w, 25u + 14u + sizeof(zeros) / sizeof(*zeros) +
                                  sizeof(nils) / sizeof(*nils) + 4u + 3u + 2u + 1u + 7u + 4u + 5u + 1u + (listener ? 2u : 0u) +
-                                 radio_pairs(s) + i2p_pairs(s));
+                                 radio_pairs(s) + i2p_pairs(s) + setting_pairs(s) + weave_pairs(s));
   key_string(w, "name", s->name);
   key_string(w, "short_name", s->name);
   key_string(w, "type", kind_name(s));
@@ -425,6 +467,8 @@ static void interface_stats(rnc_rpc_writer *w, rnc_host *h, const rnc_node *node
   }
   write_radio(w, s);
   write_i2p(w, s);
+  write_settings(w, s);
+  write_weave(w, s);
   key_bool(w, "txstalled", s->tx_stalled);
   /* this daemon's own: reading from the peer held back by ingress control, and how often that has happened */
   key_bool(w, "ingress_gated", s->ingress_gated);
