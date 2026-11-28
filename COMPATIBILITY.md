@@ -782,7 +782,9 @@ PIN). Unlike the reference, which scans for advertisements, the device is taken
 from BlueZ's list of paired devices and connected. A lost link is retried like a
 serial device. Built only where libdbus is found, not in the static release
 builds; Linux only. Tested against a stand-in for BlueZ
-(`reticulum_ble_*`), not yet against a real adapter and radio.
+(`reticulum_ble_*`) and tried on 2026-11-28 with a Linux PC (BlueZ 5.72) and this
+firmware on a T-Echo ("Bench record" in mcu/README.md). A radio holds one
+Bluetooth connection: a phone that is connected to it keeps this host out.
 
 Also fixed for every TCP interface (clients, servers and their accepted
 connections): `TCP_NODELAY` was never set, so a small frame sent right after
