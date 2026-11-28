@@ -772,8 +772,17 @@ An RNodeInterface whose `port` is `tcp://host` talks to the device over TCP
 without blocking, the radio is detected and configured when it opens, a
 detection request goes out after 3.5 s without anything written (as the
 reference's keepalive does) so a dead connection shows up, and a dropped
-connection is retried like any serial device. Bluetooth LE RNodes are not
-supported.
+connection is retried like any serial device.
+
+`port = ble://` reaches an RNode over Bluetooth LE (the Nordic UART service)
+through BlueZ: `ble://` takes any paired device whose name starts "RNode ",
+`ble://AA:BB:CC:DD:EE:FF` an address, `ble://NAME` a name, as the reference. Only
+paired devices are used (pair with `bluetoothctl`; the firmware asks for its
+PIN). Unlike the reference, which scans for advertisements, the device is taken
+from BlueZ's list of paired devices and connected. A lost link is retried like a
+serial device. Built only where libdbus is found, not in the static release
+builds; Linux only. Tested against a stand-in for BlueZ
+(`reticulum_ble_*`), not yet against a real adapter and radio.
 
 Also fixed for every TCP interface (clients, servers and their accepted
 connections): `TCP_NODELAY` was never set, so a small frame sent right after

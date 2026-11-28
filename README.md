@@ -17,7 +17,10 @@ evidence](COMPATIBILITY.md) before choosing a deployment.
 ## Build and test
 
 Default host-build requirements: C11 compiler, CMake 3.16+, OpenSSL 3 development
-files, and BZip2 development files for the compression-enabled build. The portable
+files, and BZip2 development files for the compression-enabled build. With libdbus
+development files and pkg-config (Linux), the host also reaches RNodes over Bluetooth LE
+through BlueZ (`port = ble://`); without them, or with `-DRNC_BLE=OFF`, such a port is
+refused. The static release builds do not include it. The portable
 MCU core uses neither OpenSSL nor BZip2; select both `RNC_CRYPTO=portable` and
 `RNC_PROFILE=mcu` as described below.
 
