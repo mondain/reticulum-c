@@ -182,24 +182,24 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cat > notes.md <<'NOTES'
-          ## New in v0.9.0
+          ## New in v0.9.1
 
-          **Firmware**
-          - **RNode mode keeps a burst.** The board now holds up to 64 packets in 6144 bytes waiting to be sent (it held 3), and ESP32 boards have a larger receive buffer. Before, most of a burst from a host without flow control (Reticulum's default) was lost.
-          - **A board without a clock stays heard after restarts.** It saves its time when it announces, so a board restarted soon after starting no longer repeats its time and gets ignored. A board updated from v0.8.0 or older may be ignored once for up to two minutes of announced time.
+          Two fixes for RNode links with `flow_control = yes`, which could stop for good.
 
-          **Linux programs**
-          - **Filters and limits from RNS 1.6:** `[filter] hop_limiter`, `ignored_types`, `allowed_types`, `required_only`; `hop_limiter` per interface; on `BackboneInterface`, `client_limit` and a `blocked_ips` file beside the configuration.
-          - **Status:** an RNode's settings as it reports them, RNode Multi radios' airtime and channel load, a Weave switch's load, ids and routes, and for I2P the tunnel state, b32 address and connected endpoints. Without `target_host`/`target_port`, I2P uses `I2P_SAM_ADDRESS`.
-          - **RNode over Bluetooth LE** (`port = ble://`), through BlueZ. **Only in builds from source with libdbus installed; the archives below do not include it.** Tried with this firmware on a T-Echo, not with a stock RNode.
+          - **Firmware, ESP32-S3 boards with built-in USB** (T-Beam Supreme, T3-S3): output was occasionally lost on the way to the computer, an RNode's "ready" among it. The firmware now sends over USB itself instead of through the Arduino core's driver. On a T-Beam Supreme, 3 of 300 "ready" were lost before and none of 600 after. The T3-S3 and the USB transport mode, which sends the same way, were not run. **Reflash these boards to get the fix.**
+          - **Linux programs:** a "ready" that never comes no longer holds back sending for ever. After 30 seconds (longer on very slow radio settings) the next packet goes out. The reference waits for ever. Not run on hardware.
 
-          **Known limit:** do not set `flow_control = yes` for an RNode on a T-Beam Supreme: an occasional "ready" from the board is lost and the link then stops. It is off by default.
+          ## Upgrading from v0.9.0
+
+          Nothing to change. The shared library's ABI number is still 4.
 
           ## Upgrading from v0.8.0
 
+          v0.9.0 added the larger firmware send queue, a fix for boards without a clock after restarts, announce and packet filters, `BackboneInterface` limits, more status figures and RNode over Bluetooth LE (only in builds from source with libdbus; the archives below do not include it).
+
           - **An `RNodeMultiInterface` with `id_callsign` now sends the call sign on every radio, including one with `outgoing = no`**, as the reference does. Leave `id_callsign` unset if such a radio must never transmit.
-          - **`BackboneInterface` listeners now take at most 500 clients** unless `client_limit` says otherwise.
-          - **Library users must rebuild:** public structures grew, so the shared library's ABI number is now 4.
+          - **`BackboneInterface` listeners take at most 500 clients** unless `client_limit` says otherwise.
+          - **Library users must rebuild:** public structures grew in v0.9.0.
 
           ## Upgrading from v0.7.x or older
 
