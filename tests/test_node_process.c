@@ -163,6 +163,11 @@ static void cli(const char *exe) {
     CHECK(run_check(exe, example) != 0);
     config_file(example, "[interfaces]\n[[T]]\ntype = TCPServerInterface\nlisten_port = 4242\npr_cost = x\n");
     CHECK(run_check(exe, example) != 0);
+    /* the reference's static_transport_identity is accepted: this daemon's transport identity is always kept */
+    config_file(example, "[reticulum]\nstatic_transport_identity = Yes\n" "[interfaces]\n[[T]]\ntype = TCPServerInterface\nlisten_port = 4242\n");
+    CHECK(run_check(exe, example) == 0);
+    config_file(example, "[reticulum]\nstatic_transport_identity = maybe\n" "[interfaces]\n[[T]]\ntype = TCPServerInterface\nlisten_port = 4242\n");
+    CHECK(run_check(exe, example) != 0);
     CHECK(!unlink(example));
     CHECK(run_args(exe, interactive, out, sizeof(out)) == 2);
     CHECK(run_args(exe, unknown, out, sizeof(out)) == 2);
@@ -1273,6 +1278,30 @@ static int listed_within(const char *admin, const char *needle, unsigned seconds
   }
   return 0;
 }
+/* whether any record in a discovery store contains the text */
+static int store_holds(const char *store, const char *text) {
+  DIR *d = opendir(store);
+  struct dirent *e;
+  const size_t want = strlen(text);
+  int found = 0;
+  CHECK(d);
+  while (!found && (e = readdir(d)) != NULL) {
+    char path[600], data[8192];
+    size_t n, k;
+    FILE *f;
+    if (e->d_name[0] == '.' || snprintf(path, sizeof(path), "%s/%s", store, e->d_name) >= (int)sizeof(path))
+      continue;
+    f = fopen(path, "rb");
+    if (!f)
+      continue;
+    n = fread(data, 1, sizeof(data), f);
+    fclose(f);
+    for (k = 0; !found && k + want <= n; ++k)
+      found = !memcmp(data + k, text, want);
+  }
+  closedir(d);
+  return found;
+}
 static void discovery_listen(const char *exe) {
   char dir[] = "/tmp/rnc-node-dl-XXXXXX", acfg[256], akey[256], aadmin[256],
        bcfg[256], bkey[256], badmin[256], bstate[256], netid[256], netcopy[256],
@@ -1329,6 +1358,7 @@ static void discovery_listen(const char *exe) {
         strstr(reply, "reachable_on=198.51.100.4") && strstr(reply, "status=available") &&
         strstr(reply, "transport_id=") && strstr(reply, aid));
   CHECK(!stat(store, &st) && S_ISDIR(st.st_mode));
+  CHECK(store_holds(store, RNC_VERSION_STRING)); /* the announce carries this release's version */
   stop(b, bfd);
   /* a restart still knows it (A need not be running) */
   stop(a, afd);
@@ -3294,7 +3324,7 @@ static void discovery_announce_reference(const char *exe, const char *reference,
     reference_tool(python, reference, "RNS.Utilities.rnstatus", list, out,
                    sizeof(out));
     ok = strstr(out, "Oracle Listener") && strstr(out, "BackboneInterface") &&
-         strstr(out, "192.0.2.7") && strstr(out, "reticulum-c 0.2") &&
+         strstr(out, "192.0.2.7") && strstr(out, "reticulum-c " RNC_VERSION_STRING) &&
          strstr(out, "Enabled");
     if (!ok)
       fprintf(stderr, "rnstatus -d -D output:\n%s\n", out);

@@ -1111,3 +1111,35 @@ int rnc_discovery_status(double delta) {
     return RNC_DISCOVERY_STATUS_UNKNOWN;
   return RNC_DISCOVERY_STATUS_AVAILABLE;
 }
+
+/* The leading components of a dotted version, as RNS.Discovery.version_tuple: of each part the digits it starts with,
+ * ending at a part that starts with none. Returns how many of the first three there are. */
+static size_t version_parts(const char *text, unsigned long out[3]) {
+  size_t n = 0;
+  while (isspace((unsigned char)*text))
+    ++text;
+  while (n < 3u && isdigit((unsigned char)*text)) {
+    char *end;
+    out[n++] = strtoul(text, &end, 10);
+    text = strchr(end, '.');
+    if (!text)
+      break;
+    ++text;
+  }
+  return n;
+}
+int rnc_discovery_autoconnect_verified(const rnc_discovery_info *info) {
+  unsigned long have[3], need[3];
+  size_t i, got;
+  if (!info || strcmp(info->impl_name, "RNS"))
+    return 0;
+  got = version_parts(info->version, have);
+  (void)version_parts(RNC_DISCOVERY_AUTOCONNECT_MIN_VERSION, need);
+  for (i = 0; i < 3u; ++i) {
+    if (i == got)
+      return 0; /* "1.5" comes before "1.5.7" */
+    if (have[i] != need[i])
+      return have[i] > need[i];
+  }
+  return 1;
+}

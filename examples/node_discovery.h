@@ -8,7 +8,6 @@
 #include <poll.h>
 #include <sys/wait.h>
 #define DISCOVERY_IMPL_NAME "reticulum-c"
-#define DISCOVERY_VERSION "0.2"
 #define DISCOVERY_JOB_DEFAULT_MS 60000u
 #define DISCOVERY_DEFAULT_INTERVAL_S (6u * 60u * 60u)
 #define DISCOVERY_SLICE 4000u
@@ -139,7 +138,7 @@ static int discovery_describe(const interface_config *f, rnc_discovery_info *inf
   memcpy(info->transport_id, mgmt.identity->hash, 16);
   (void)snprintf(info->impl_name, sizeof(info->impl_name), "%s",
                  DISCOVERY_IMPL_NAME);
-  (void)snprintf(info->version, sizeof(info->version), "%s", DISCOVERY_VERSION);
+  (void)snprintf(info->version, sizeof(info->version), "%s", RNC_VERSION_STRING);
   (void)snprintf(info->name, sizeof(info->name), "%s",
                  f->disc_name[0] ? f->disc_name : f->name);
   if (f->has_lxmf) {
@@ -603,46 +602,14 @@ static void discovery_list(admin_client *c, uint64_t unix_seconds) {
 
 /* ---- auto-connect (BackboneInterface announcements only) ---- */
 #define AUTOCONNECT_ID_BASE 0x7ffd0000u
-#define AUTOCONNECT_MIN_VERSION "1.5.2"
 static size_t autoconnect_count(void) {
   size_t i, n = 0;
   for (i = 0; i < 16; ++i)
     n += disc.ac[i].used;
   return n;
 }
-/* components of a dotted version, as RNS.Discovery.version_tuple */
-static int version_parts(const char *text, unsigned out[4]) {
-  size_t n = 0;
-  while (*text && n < 4) {
-    char *end;
-    unsigned long v;
-    if (!isdigit((unsigned char)*text))
-      break;
-    v = strtoul(text, &end, 10);
-    out[n++] = (unsigned)v;
-    text = *end == '.' ? end + 1 : end;
-    if (*end != '.')
-      break;
-  }
-  return (int)n;
-}
 static int autoconnect_qualified(const rnc_discovery_info *info) {
-  unsigned have[4] = {0}, need[4] = {0};
-  int hn, nn, i;
-  if (mgmt.settings.autoconnect_unverified)
-    return 1;
-  if (strcmp(info->impl_name, "RNS") || !info->version[0])
-    return 0;
-  hn = version_parts(info->version, have);
-  nn = version_parts(AUTOCONNECT_MIN_VERSION, need);
-  if (!hn)
-    return 0;
-  for (i = 0; i < 4 && (i < hn || i < nn); ++i) {
-    unsigned h = i < hn ? have[i] : 0, n = i < nn ? need[i] : 0;
-    if (h != n)
-      return h > n;
-  }
-  return 1;
+  return mgmt.settings.autoconnect_unverified || rnc_discovery_autoconnect_verified(info);
 }
 static int autoconnect_exists(const rnc_discovery_info *info) {
   uint8_t endpoint[32];

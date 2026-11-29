@@ -345,9 +345,27 @@ static void sealing(void) {
   CHECK(rnc_discovery_seal(packed, n, stamp, NULL, rng, NULL, data, 10,
                            &written) == RNC_NO_SPACE && written == 0);
 }
+/* What is connected to without autoconnect_unverified_implementations: the reference implementation, at the version
+ * it asks for (RNS.Discovery AUTOCONNECT_IMPLS and AUTOCONNECT_MIN_V in 1.6.1). */
+static int verified(const char *implementation, const char *version) {
+  rnc_discovery_info i;
+  fill_common(&i, "BackboneInterface", "x");
+  CHECK(strlen(implementation) < sizeof(i.impl_name) && strlen(version) < sizeof(i.version));
+  strcpy(i.impl_name, implementation);
+  strcpy(i.version, version);
+  return rnc_discovery_autoconnect_verified(&i);
+}
+static void autoconnect_version(void) {
+  CHECK(!verified("RNS", "1.5.2") && !verified("RNS", "1.5.6") && !verified("RNS", "1.4.9"));
+  CHECK(verified("RNS", "1.5.7") && verified("RNS", "1.6.1") && verified("RNS", "1.10") && verified("RNS", "2"));
+  CHECK(verified("RNS", " 1.6.1") && verified("RNS", "1.5.7rc1") && !verified("RNS", "1.5"));
+  CHECK(!verified("RNS", "") && !verified("RNS", "x") && !verified("reticulum-c", "9.0") && !verified("", "9.0"));
+}
 int main(int argc, char **argv) {
   CHECK(argc == 2);
-  if (!strcmp(argv[1], "packing"))
+  if (!strcmp(argv[1], "autoconnect_version"))
+    autoconnect_version();
+  else if (!strcmp(argv[1], "packing"))
     packing();
   else if (!strcmp(argv[1], "parsing"))
     parsing();
