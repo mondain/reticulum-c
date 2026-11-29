@@ -101,6 +101,12 @@ typedef struct config {
       no_link_mtu_discovery;
   uint8_t mgmt_allowed[RNC_SERVICE_ALLOWLIST][16];
   size_t mgmt_allowed_count;
+  /* [filter] */
+  int has_hop_limit, required_only;
+  unsigned long hop_limit;
+  uint8_t ignored_types[RNC_NODE_TYPE_FILTERS][10], allowed_types[RNC_NODE_TYPE_FILTERS][10];
+  size_t ignored_count, allowed_count;
+  char directory[512]; /* of the configuration file: where blocked_ips is looked for */
   char network_identity[512]; /* identity file path, empty = none */
   char instance_name[64];     /* names the shared instance's Unix sockets; "default" when unset */
   int loglevel;               /* [logging]; RNC_LOG_NOTICE when absent */
@@ -381,6 +387,77 @@ static int sub_key(struct sub_config *sub, const char *key, const char *value) {
   return 1;
 }
 static int cost_value(const char *value, double cap, double *out);
+/* [filter] ignored_types and allowed_types: destination names, or <name hash> in 20 hex digits. */
+static int type_list(const char *value, uint8_t (*out)[10], size_t *count) {
+  char copy[512], *token, *save = NULL;
+  if (!text_copy(copy, sizeof(copy), value))
+    return 0;
+  for (token = strtok_r(copy, ",", &save); token; token = strtok_r(NULL, ",", &save)) {
+    uint8_t hash[32];
+    size_t length;
+    while (*token == ' ' || *token == '\t')
+      ++token;
+    length = strlen(token);
+    while (length && (token[length - 1] == ' ' || token[length - 1] == '\t'))
+      token[--length] = 0;
+    if (!length)
+      continue;
+    if (*count == RNC_NODE_TYPE_FILTERS)
+      return 0;
+    if (token[0] == '<') {
+      unsigned i, byte;
+      if (length != 22 || token[21] != '>')
+        return 0;
+      for (i = 0; i < 10; ++i) {
+        if (!isxdigit((unsigned char)token[1 + 2 * i]) || !isxdigit((unsigned char)token[2 + 2 * i]) ||
+            sscanf(token + 1 + 2 * i, "%2x", &byte) != 1)
+          return 0;
+        out[*count][i] = (uint8_t)byte;
+      }
+    } else {
+      if (rnc_hash(token, length, hash) != RNC_OK)
+        return 0;
+      memcpy(out[*count], hash, 10);
+    }
+    ++*count;
+  }
+  return 1;
+}
+static int filter_key(config *c, const char *key, const char *value) {
+  if (!strcmp(key, "required_only"))
+    return boolean(value, &c->required_only);
+  if (!strcmp(key, "hop_limiter")) { /* the reference clamps to 0..128 */
+    if (!number(value, UINT32_MAX, &c->hop_limit))
+      return 0;
+    if (c->hop_limit > 128u)
+      c->hop_limit = 128u;
+    c->has_hop_limit = 1;
+    return 1;
+  }
+  if (!strcmp(key, "ignored_types"))
+    return type_list(value, c->ignored_types, &c->ignored_count);
+  if (!strcmp(key, "allowed_types"))
+    return type_list(value, c->allowed_types, &c->allowed_count);
+  return 1; /* the reference ignores what it does not know here */
+}
+/* The reference's blocked_ips file beside the configuration: an address a line, # for comments. */
+static void load_blocked_ips(const config *c, rnc_host *host) {
+  char path[600], line[128];
+  FILE *file;
+  unsigned count = 0;
+  if (!c->directory[0] || snprintf(path, sizeof(path), "%s/blocked_ips", c->directory) >= (int)sizeof(path))
+    return;
+  file = fopen(path, "r");
+  if (!file)
+    return;
+  while (fgets(line, sizeof(line), file)) {
+    char *text = trim(line);
+    if (*text && *text != '#' && rnc_host_block_ip(host, text) == RNC_OK)
+      ++count;
+  }
+  (void)fclose(file);
+  rnc_logf(RNC_LOG_VERBOSE, "daemon", "loaded %u blocked IPs", count);
+}
 static int interface_key(interface_config *f, const char *key,
                          const char *value) {
   unsigned long n;
@@ -558,6 +635,16 @@ static int interface_key(interface_config *f, const char *key,
     if (!boolean(value, &b))
       return 0;
     f->host.no_output = !b;
+    return 1;
+  }
+  if (!strcmp(key, "hop_limiter") || !strcmp(key, "client_limit")) {
+    unsigned long v;
+    if (!number(value, UINT32_MAX, &v))
+      return 0;
+    if (key[0] == 'h')
+      f->host.hop_limit = v > 128u ? 128u : (unsigned)v;
+    else
+      f->host.client_limit = (size_t)v;
     return 1;
   }
   if (!strcmp(key, "block_fast_flapping")) {
@@ -912,6 +999,13 @@ static int finish_config(config *c) {
     }
     if (f->backbone && !f->host.bitrate)
       f->host.bitrate = 100000000u; /* reference BITRATE_GUESS */
+    if (f->backbone && f->host.kind == RNC_HOST_TCP_LISTEN) {
+      /* BackboneInterface only, as the reference: at most client_limit (500) clients, never a blocked address */
+      if (!f->host.client_limit)
+        f->host.client_limit = 500u;
+      f->host.refuse_blocked = 1;
+    } else
+      f->host.client_limit = 0;
     if (!f->enabled)
       continue;
     ++enabled;
@@ -1060,6 +1154,16 @@ static int read_config(const char *path, config *c) {
   int section = 0, valid = 1;
   interface_config *current = NULL;
   memset(c, 0, sizeof(*c));
+  {
+    const char *slash = strrchr(path, '/');
+    const size_t n = slash ? (size_t)(slash - path) : 0;
+    if (!slash)
+      memcpy(c->directory, ".", 2);
+    else if (n < sizeof(c->directory)) {
+      memcpy(c->directory, path, n ? n : 1u);
+      c->directory[n ? n : 1u] = 0;
+    }
+  }
   c->shared_port = 37428;
   c->control_port = 37429;
   c->loglevel = RNC_LOG_NOTICE;
@@ -1144,6 +1248,9 @@ static int read_config(const char *path, config *c) {
         current = NULL;
       } else if (!strcmp(s, "[stamps]")) {
         section = 6;
+        current = NULL;
+      } else if (!strcmp(s, "[filter]")) {
+        section = 7;
         current = NULL;
       } else if (!strcmp(s, "[interfaces]")) {
         section = 2;
@@ -1355,6 +1462,11 @@ static int read_config(const char *path, config *c) {
           valid = 0;
           break;
         }
+      }
+    } else if (section == 7) {
+      if (!filter_key(c, s, value)) {
+        valid = 0;
+        break;
       }
     } else if (section == 4) {
       unsigned long n;
@@ -1722,6 +1834,14 @@ static int start_node(config *c, const rnc_identity *id, const char *state,
   if (!*host)
     goto fail;
   (void)rnc_node_set_stamp_policy(*node, &c->stamps);
+  if (c->has_hop_limit)
+    (void)rnc_node_hop_limit(*node, (unsigned)c->hop_limit);
+  for (i = 0; i < c->ignored_count; ++i)
+    (void)rnc_node_filter_type(*node, c->ignored_types[i], 0);
+  for (i = 0; i < c->allowed_count; ++i)
+    (void)rnc_node_filter_type(*node, c->allowed_types[i], 1);
+  (void)rnc_node_required_only(*node, c->required_only);
+  load_blocked_ips(c, *host);
   /* link request stamps are searched on the host's threads (max_workers); lr_stamp_timeout bounds them as a trial budget (about a quarter of the time named, so a hostile cost cannot hold the loop for long) */
   (void)rnc_host_set_link_stamping(*host, c->max_workers, (uint64_t)(c->lr_stamp_timeout * 50000.0), c->always_stamp_lrs);
   if (c->explicit_proofs)
@@ -2186,6 +2306,12 @@ static const char *example_config =
     "# pr_stamp_timeout = 15\n"
     "# max_workers = 4\n"
     "# worker_niceness = 16\n"
+    "\n"
+    "# [filter]\n"
+    "# hop_limiter = 128            (drop packets that have made this many hops)\n"
+    "# ignored_types = app.aspect   (announces of these destinations are dropped)\n"
+    "# required_only = No           (take only announces of allowed_types)\n"
+    "# allowed_types = app.aspect\n"
     "\n"
     "[logging]\n"
     "# 0 critical, 1 error, 2 warning, 3 notice, 4 verbose, 5 debug, 6 extreme, 7 trace\n"

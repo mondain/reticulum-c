@@ -462,6 +462,8 @@ typedef struct host_interface {
   char ax_call[7];
   int flap_on, flap_pending, no_output;
   uint64_t flap_threshold_ms, flap_expiry_ms, spawned_at;
+  size_t client_limit; /* TCP_LISTEN */
+  int refuse_blocked;
   unsigned flap_grace;
   char peer_ip[INET6_ADDRSTRLEN];
   host_flap flaps[HOST_FLAP_SLOTS];
@@ -504,6 +506,8 @@ struct rnc_host {
   int held;
   rnc_node_event held_event;
   uint64_t ic_window_at, ec_at;
+  char blocked[RNC_HOST_BLOCKED][INET6_ADDRSTRLEN]; /* the blocked_ips list */
+  size_t blocked_count;
 };
 static host_interface *find_interface(rnc_host *h, uint32_t id) {
   size_t i;
@@ -2019,6 +2023,7 @@ rnc_result rnc_host_add(rnc_host *h, uint32_t id, const rnc_host_config *c) {
   f->policy.no_announces_from_internal = c->no_announces_from_internal;
   f->policy.announces_to_internal = c->announces_to_internal;
   f->policy.gravity = c->gravity;
+  f->policy.hop_limit = c->hop_limit;
   f->status.gravity = c->gravity;
   f->status.announces_to_internal = c->announces_to_internal != 0;
   f->policy.ingress = c->ingress;
@@ -2044,6 +2049,8 @@ rnc_result rnc_host_add(rnc_host *h, uint32_t id, const rnc_host_config *c) {
   f->ready = !c->flow_control;
   f->kiss = c->kiss_framing;
   f->flap_on = c->fast_flap.enabled;
+  f->client_limit = c->client_limit;
+  f->refuse_blocked = c->refuse_blocked != 0;
   f->no_output = c->no_output;
   f->flap_threshold_ms =
       (c->fast_flap.threshold_seconds ? c->fast_flap.threshold_seconds : 20u) *
@@ -2331,13 +2338,21 @@ fail: {
   return r;
 }
 }
+static int ip_blocked(const rnc_host *h, const char *ip) {
+  size_t i;
+  for (i = 0; i < h->blocked_count; ++i)
+    if (!strcmp(h->blocked[i], ip))
+      return 1;
+  return 0;
+}
+/* A listener's refused addresses: the blocked list, if it heeds it, then those flapping that are not on it. */
 static size_t blocked_count(const rnc_host *h, const host_interface *l) {
-  size_t i, n = 0;
+  size_t i, n = l->refuse_blocked ? h->blocked_count : 0;
   if (!l->flap_on)
-    return 0;
+    return n;
   for (i = 0; i < HOST_FLAP_SLOTS; ++i)
     if (l->flaps[i].count > l->flap_grace &&
-        !flap_expired(l, &l->flaps[i], h->now))
+        !flap_expired(l, &l->flaps[i], h->now) && !(l->refuse_blocked && ip_blocked(h, l->flaps[i].ip)))
       ++n;
   return n;
 }
@@ -2349,8 +2364,14 @@ rnc_result rnc_host_blocked_ip(const rnc_host *h, uint32_t id, size_t index, cha
     const host_interface *l = &h->interfaces[i];
     if (!l->used || l->status.interface_id != id)
       continue;
+    if (l->refuse_blocked) {
+      if (index < h->blocked_count)
+        return copy_text(out, size, h->blocked[index]) ? RNC_OK : RNC_NO_SPACE;
+      index -= h->blocked_count;
+    }
     for (k = 0; l->flap_on && k < HOST_FLAP_SLOTS; ++k)
-      if (l->flaps[k].count > l->flap_grace && !flap_expired(l, &l->flaps[k], h->now) && !index--)
+      if (l->flaps[k].count > l->flap_grace && !flap_expired(l, &l->flaps[k], h->now) &&
+          !(l->refuse_blocked && ip_blocked(h, l->flaps[k].ip)) && !index--)
         return copy_text(out, size, l->flaps[k].ip) ? RNC_OK : RNC_NO_SPACE;
     return RNC_AGAIN;
   }
@@ -2617,6 +2638,30 @@ static rnc_result input_packet(rnc_host *h, host_interface *f,
   count_input(h, f, &p, wire_size, r);
   return pump_node(h);
 }
+rnc_result rnc_host_block_ip(rnc_host *h, const char *address) {
+  struct in6_addr raw;
+  char text[INET6_ADDRSTRLEN];
+  int family;
+  if (!h || !address)
+    return RNC_INVALID;
+  family = inet_pton(AF_INET, address, &raw) == 1 ? AF_INET : inet_pton(AF_INET6, address, &raw) == 1 ? AF_INET6 : 0;
+  /* kept in the form accept() reports addresses in */
+  if (!family || !inet_ntop(family, &raw, text, sizeof(text)))
+    return RNC_INVALID;
+  if (ip_blocked(h, text))
+    return RNC_OK;
+  if (h->blocked_count == RNC_HOST_BLOCKED)
+    return RNC_NO_SPACE;
+  memcpy(h->blocked[h->blocked_count++], text, strlen(text) + 1u);
+  return RNC_OK;
+}
+static size_t clients_of(const rnc_host *h, uint32_t parent) {
+  size_t i, n = 0;
+  for (i = 0; i < RNC_HOST_SLOTS; ++i)
+    if (h->interfaces[i].used && h->interfaces[i].status.parent_id == parent)
+      ++n;
+  return n;
+}
 static void accept_tcp(rnc_host *h, host_interface *parent) {
   int fd;
   host_interface *f;
@@ -2632,6 +2677,18 @@ static void accept_tcp(rnc_host *h, host_interface *parent) {
   else if (peer.ss_family == AF_INET6)
     (void)inet_ntop(AF_INET6, &((struct sockaddr_in6 *)&peer)->sin6_addr, ip,
                     sizeof(ip));
+  if (parent->client_limit && clients_of(h, parent->status.interface_id) >= parent->client_limit) {
+    rnc_logf(RNC_LOG_DEBUG, "host", "refusing a connection on %s: its client limit is reached", parent->status.name);
+    close(fd);
+    ++parent->status.dropped_packets;
+    return;
+  }
+  if (parent->refuse_blocked && ip_blocked(h, ip)) {
+    rnc_logf(RNC_LOG_DEBUG, "host", "refusing connection from blocked address %s on %s", ip, parent->status.name);
+    close(fd);
+    ++parent->status.dropped_packets;
+    return;
+  }
   if (parent->flap_on && flap_blocked(parent, ip, h->now)) {
     rnc_logf(RNC_LOG_NOTICE, "host",
              "refusing connection from fast-flapping address %s on %s", ip,

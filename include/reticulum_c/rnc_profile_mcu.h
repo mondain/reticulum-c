@@ -88,6 +88,9 @@
 #ifndef RNC_NODE_BLACKHOLE
 #define RNC_NODE_BLACKHOLE 8
 #endif
+#ifndef RNC_NODE_TYPE_FILTERS
+#define RNC_NODE_TYPE_FILTERS 4u
+#endif
 
 #ifndef RNC_NODE_QUEUE
 #define RNC_NODE_QUEUE 4u
