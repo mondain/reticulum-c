@@ -370,6 +370,67 @@ static void station_id(void) {
   puts("rnode multi station ID test passed");
 }
 
+/* With flow control a radio waits for "ready" after each packet. If that never comes the wait ends by itself: after
+ * 30 seconds, or after four full packets' air time on a slow radio. A station ID starts the wait like any packet. */
+static void ready_timeout(void) {
+  static const uint8_t types[2] = {0x00, 0x00};
+  static const uint8_t one = 1;
+  rnc_host_subradio subs[2];
+  rnc_host_config c;
+  rnc_packet plain = {0};
+  rig r;
+  unsigned k;
+  subs[0] = sub("fast", 0, 915000000, 500000, 10, 7, 5);
+  subs[1] = sub("slow", 1, 868000000, 125000, 10, 12, 5); /* 293 bit/s: four 508 byte packets take 55 s */
+  subs[0].flow_control = subs[1].flow_control = 1;
+  rig_start(&r, 1, 1, 74, types, 2);
+  c = multi_config(ptsname(r.e.master), subs, 2);
+  CHECK(rnc_host_add(r.host, 1, &c) == RNC_OK);
+  rig_run(&r, 2000);
+  plain.flags = 8;
+  plain.data_size = 1;
+  plain.data[0] = 0x11;
+  for (k = 0; k < 3; ++k)
+    CHECK(rnc_node_send(r.node, &plain, 1700000000, r.now) == RNC_OK);
+  rig_run(&r, 1000);
+  CHECK(r.e.radio[0].data_frames == 1 && r.e.radio[1].data_frames == 1);
+  rig_run(&r, 27000);
+  CHECK(r.e.radio[0].data_frames == 1 && r.e.radio[1].data_frames == 1);
+  rig_run(&r, 4000); /* 32 s */
+  CHECK(r.e.radio[0].data_frames == 2 && r.e.radio[1].data_frames == 1);
+  emu_select(&r.e, 0); /* "ready" still releases at once, and the wait starts over */
+  emu_write(&r.e, 0x0f, &one, 1);
+  rig_run(&r, 1000);
+  CHECK(r.e.radio[0].data_frames == 3);
+  rig_run(&r, 20000); /* 53 s */
+  CHECK(r.e.radio[1].data_frames == 1);
+  rig_run(&r, 5000); /* 58 s */
+  CHECK(r.e.radio[1].data_frames == 2);
+  rig_stop(&r);
+
+  subs[0] = sub("A", 0, 915000000, 500000, 10, 7, 5);
+  subs[0].flow_control = 1;
+  rig_start(&r, 1, 1, 74, types, 2);
+  c = multi_config(ptsname(r.e.master), subs, 1);
+  c.id_callsign = "N0CALL";
+  c.id_interval = 100;
+  CHECK(rnc_host_add(r.host, 1, &c) == RNC_OK);
+  rig_run(&r, 2000);
+  CHECK(rnc_node_send(r.node, &plain, 1700000000, r.now) == RNC_OK);
+  rig_run(&r, 1000);
+  emu_select(&r.e, 0);
+  emu_write(&r.e, 0x0f, &one, 1);
+  rig_run(&r, 101000); /* the station ID goes out, and its "ready" is lost */
+  CHECK(r.e.radio[0].data_frames == 2 && is_callsign(&r.e.radio[0]));
+  CHECK(rnc_node_send(r.node, &plain, 1700000000, r.now) == RNC_OK);
+  rig_run(&r, 15000);
+  CHECK(r.e.radio[0].data_frames == 2);
+  rig_run(&r, 20000);
+  CHECK(r.e.radio[0].data_frames == 3);
+  rig_stop(&r);
+  puts("rnode multi ready timeout test passed");
+}
+
 /* Packets go out on every outgoing radio, preceded by a selection; a radio
  * set not to transmit stays silent. */
 static void transmit(void) {
@@ -766,6 +827,8 @@ int main(int argc, char **argv) {
     stats();
   else if (!strcmp(argv[1], "station_id"))
     station_id();
+  else if (!strcmp(argv[1], "ready_timeout"))
+    ready_timeout();
   else if (!strcmp(argv[1], "transmit"))
     transmit();
   else if (!strcmp(argv[1], "receive"))
