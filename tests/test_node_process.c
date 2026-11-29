@@ -1486,17 +1486,6 @@ static void discovery_autoconnect(const char *exe) {
   CHECK(snprintf(bcfg, sizeof(bcfg), "%s/b.config", dir) > 0);
   CHECK(snprintf(bkey, sizeof(bkey), "%s/b.identity", dir) > 0);
   CHECK(snprintf(badmin, sizeof(badmin), "%s/b.admin", dir) > 0);
-  write_config(acfg,
-               "[reticulum]\nenable_transport = Yes\nshare_instance = No\n"
-               "discovery_job_interval = 1\n[interfaces]\n[[Plain]]\ntype = "
-               "TCPServerInterface\nlisten_ip = 127.0.0.1\nlisten_port = %u\n"
-               "[[Public]]\ntype = BackboneInterface\nlisten_ip = 127.0.0.1\n"
-               "port = %u\ndiscoverable = yes\ndiscovery_name = Beta "
-               "Backbone\ndiscovery_stamp_value = 8\nreachable_on = "
-               "127.0.0.1\nannounce_interval_seconds = 2\n",
-               bootstrap_port, public_port);
-  a = start(exe, acfg, akey, aadmin, &afd);
-  ready_line(afd, aid);
   write_config(bcfg,
                "[reticulum]\nenable_transport = No\nshare_instance = No\n"
                "discover_interfaces = yes\nrequired_discovery_value = 8\n"
@@ -1508,6 +1497,36 @@ static void discovery_autoconnect(const char *exe) {
                "target_host = 127.0.0.1\ntarget_port = %u\nbootstrap_only = "
                "yes\nreconnect_wait = 1\n",
                bootstrap_port);
+  /* as the reference: a node that is not a transport node is listed but never connected to, whatever else is allowed */
+  write_config(acfg,
+               "[reticulum]\nenable_transport = No\nshare_instance = No\n"
+               "discovery_job_interval = 1\n[interfaces]\n[[Plain]]\ntype = "
+               "TCPServerInterface\nlisten_ip = 127.0.0.1\nlisten_port = %u\n"
+               "[[Public]]\ntype = BackboneInterface\nlisten_ip = 127.0.0.1\n"
+               "port = %u\ndiscoverable = yes\ndiscovery_name = Gamma "
+               "Backbone\ndiscovery_stamp_value = 8\nreachable_on = "
+               "127.0.0.1\nannounce_interval_seconds = 2\n",
+               bootstrap_port, public_port);
+  a = start(exe, acfg, akey, aadmin, &afd);
+  ready_line(afd, aid);
+  b = start(exe, bcfg, bkey, badmin, &bfd);
+  ready_line(bfd, bid);
+  CHECK(listed_within(badmin, "Gamma Backbone", 40));
+  CHECK(!status_wait(badmin, "id=2147287040", 1, 6));
+  CHECK(status_ids_below(badmin, 2147287040ul) == 1); /* and the bootstrap link stays */
+  stop(b, bfd);
+  stop(a, afd);
+  write_config(acfg,
+               "[reticulum]\nenable_transport = Yes\nshare_instance = No\n"
+               "discovery_job_interval = 1\n[interfaces]\n[[Plain]]\ntype = "
+               "TCPServerInterface\nlisten_ip = 127.0.0.1\nlisten_port = %u\n"
+               "[[Public]]\ntype = BackboneInterface\nlisten_ip = 127.0.0.1\n"
+               "port = %u\ndiscoverable = yes\ndiscovery_name = Beta "
+               "Backbone\ndiscovery_stamp_value = 8\nreachable_on = "
+               "127.0.0.1\nannounce_interval_seconds = 2\n",
+               bootstrap_port, public_port);
+  a = start(exe, acfg, akey, aadmin, &afd);
+  ready_line(afd, aid);
   b = start(exe, bcfg, bkey, badmin, &bfd);
   ready_line(bfd, bid);
   /* auto-connected interface appears, bootstrap link goes: one TCP client */

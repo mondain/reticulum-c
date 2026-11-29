@@ -608,8 +608,9 @@ static size_t autoconnect_count(void) {
     n += disc.ac[i].used;
   return n;
 }
+/* only transport nodes, as the reference: another would take a slot and carry traffic nowhere */
 static int autoconnect_qualified(const rnc_discovery_info *info) {
-  return mgmt.settings.autoconnect_unverified || rnc_discovery_autoconnect_verified(info);
+  return info->transport && (mgmt.settings.autoconnect_unverified || rnc_discovery_autoconnect_verified(info));
 }
 static int autoconnect_exists(const rnc_discovery_info *info) {
   uint8_t endpoint[32];
