@@ -468,13 +468,14 @@ static void test_budget_edge_cases(void) {
   CHECK_EQ(a.li.q_count, 0);
   CHECK_EQ(a.li.stats.tx_packets, 0);
   CHECK_EQ(med.frames_sent, 0);
-  /* queue overflow: the queue holds three packets */
+  /* the queue holds a stock RNode's worth: RNC_LORA_TXQ_BYTES of packets, up to RNC_LORA_TXQ of them */
   {
     unsigned i, accepted = 0;
+    const unsigned fit = RNC_LORA_TXQ_BYTES / 500u;
     sim_medium med2;
     sim_board c, d;
     sim_board *bs2[2];
-    rnc_lora_params q = prm(125000, 7, 14);
+    rnc_lora_params q = prm(500000, 7, 14);
     sim_medium_init(&med2, 62);
     sim_board_init(&c, &med2, 1262, 1, 10000);
     sim_board_init(&d, &med2, 1262, 2, 10000);
@@ -484,25 +485,62 @@ static void test_budget_edge_cases(void) {
     sim_board_start(&c, &q);
     sim_board_start(&d, &q);
     pump(&med2, bs2, 2, 50, 1);
-    for (i = 0; i < 10; i++)
-      if (rnc_lora_if_send(&c.li, pkt, 100, med2.now_us) == 0)
+    CHECK_EQ(fit, 12);
+    for (i = 0; i < 20; i++)
+      if (rnc_lora_if_send(&c.li, pkt, 500, med2.now_us) == 0)
         accepted++;
-    CHECK_EQ(accepted, RNC_LORA_TXQ);
-    CHECK_EQ(c.li.stats.tx_dropped_queue, 10 - RNC_LORA_TXQ);
+    CHECK_EQ(accepted, fit);
+    CHECK_EQ(c.li.stats.tx_dropped_queue, 20 - fit);
     /* oversized and empty packets are refused */
     CHECK_EQ(rnc_lora_if_send(&c.li, pkt, 509, med2.now_us), -1);
     CHECK_EQ(rnc_lora_if_send(&c.li, pkt, 0, med2.now_us), -1);
-    pump(&med2, bs2, 2, 4000, 2);
-    CHECK_EQ(c.li.stats.tx_packets, RNC_LORA_TXQ);
-    {
-      unsigned got = 0;
-      uint8_t buf[508];
-      /* the receiver holds one packet until it is collected: the others are counted as overrun */
-      while (rnc_lora_if_recv(&d.li, buf, sizeof(buf)))
-        got++;
-      CHECK(got >= 1);
-      CHECK_EQ(d.li.stats.rx_packets + d.li.stats.rx_overrun, RNC_LORA_TXQ);
+    pump(&med2, bs2, 2, 20000, 2);
+    CHECK_EQ(c.li.stats.tx_packets, fit);
+    CHECK_EQ(c.li.q_count, 0);
+    /* many small packets: the count is the limit, not the bytes */
+    for (accepted = 0, i = 0; i < RNC_LORA_TXQ + 5u; i++)
+      if (rnc_lora_if_send(&c.li, pkt, 10, med2.now_us) == 0)
+        accepted++;
+    CHECK_EQ(accepted, RNC_LORA_TXQ);
+  }
+  /* packets of many sizes going in while others go out, round the end of the buffer several times: every one that was
+   * accepted arrives, whole and in order */
+  {
+    sim_medium med3;
+    sim_board c, d;
+    sim_board *bs3[2];
+    rnc_lora_params q = prm(500000, 7, 14);
+    unsigned next = 0, got = 0, step, wrong = 0;
+    uint8_t out[508], buf[508];
+    sim_medium_init(&med3, 63);
+    sim_board_init(&c, &med3, 1262, 1, 10000);
+    sim_board_init(&d, &med3, 1262, 2, 10000);
+    bs3[0] = &c;
+    bs3[1] = &d;
+    sim_link_all(&med3, 100);
+    sim_board_start(&c, &q);
+    sim_board_start(&d, &q);
+    pump(&med3, bs3, 2, 50, 1);
+    for (step = 0; step < 6000 && got < 200; ++step) {
+      while (next < 200) { /* fill whatever room there is */
+        const unsigned size = 3u + (next * 137u) % 480u;
+        fill(out, size, next);
+        if (rnc_lora_if_send(&c.li, out, size, med3.now_us) != 0)
+          break;
+        ++next;
+      }
+      pump(&med3, bs3, 2, 20, 1);
+      while (rnc_lora_if_recv(&d.li, buf, sizeof(buf))) {
+        const unsigned size = 3u + (got * 137u) % 480u;
+        fill(out, size, got);
+        if (memcmp(out, buf, size))
+          ++wrong;
+        ++got;
+      }
     }
+    CHECK_EQ(got, 200);
+    CHECK_EQ(wrong, 0);
+    CHECK_EQ(sim_board_violations(&c) + sim_board_violations(&d), 0);
   }
 }
 

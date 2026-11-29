@@ -408,7 +408,10 @@ static void reticulum_task(void *) {
 void setup() {
   hardware_init();
 #if defined(ARDUINO_ARCH_ESP32)
-  Serial.setRxBufferSize(2048);
+  // Bytes that arrive while this is full are lost, and a packet missing some is sent damaged. A host may write a
+  // burst as large as the radio's send queue before the task reads it (native USB delivers kilobytes in
+  // milliseconds): the queue's size and room for the framing and escapes.
+  Serial.setRxBufferSize(RNC_LORA_TXQ_BYTES + 2048);
 #endif
   Serial.begin(RNC_MCU_BAUD);
   // Runtime provisioning (wifi_mode.h, nrf_mode.cpp): the console runs when Wi-Fi mode has no

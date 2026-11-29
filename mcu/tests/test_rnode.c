@@ -706,26 +706,43 @@ static size_t count_ready(const uint8_t *buf, size_t len) {
 }
 static void test_flow_control(void) {
   static duo d;
-  uint8_t pkt[100];
+  uint8_t pkt[500];
   unsigned i;
   size_t ready_before;
+  const unsigned fit = RNC_LORA_TXQ_BYTES / sizeof(pkt);
   duo_init(&d);
   d.host_out_len = 0;
   fill_pattern(pkt, sizeof(pkt));
-  /* the queue takes RNC_LORA_TXQ packets; READY follows each one that leaves room */
-  for (i = 0; i < RNC_LORA_TXQ; i++)
+  /* READY follows each packet that leaves room for another of any size */
+  for (i = 0; i < fit; i++)
     host_sends_packet(&d, pkt, sizeof(pkt));
   d.host_out_len += rnc_rnode_pull(&d.f.rn, d.host_out, sizeof(d.host_out));
-  CHECK_EQ(count_ready(d.host_out, d.host_out_len), RNC_LORA_TXQ - 1u);
+  CHECK_EQ(count_ready(d.host_out, d.host_out_len), fit - 1u);
+  CHECK_EQ(d.f.rn.stats.drops_queue, 0);
   /* a packet beyond the queue is dropped and counted, with no READY */
   ready_before = count_ready(d.host_out, d.host_out_len);
   host_sends_packet(&d, pkt, sizeof(pkt));
   d.host_out_len += rnc_rnode_pull(&d.f.rn, d.host_out + d.host_out_len, sizeof(d.host_out) - d.host_out_len);
   CHECK_EQ(count_ready(d.host_out, d.host_out_len), ready_before);
   CHECK_EQ(d.f.rn.stats.drops_queue, 1);
-  /* once one has gone out, READY comes */
-  duo_run(&d, 3000);
+  /* once there is room for a full-size packet again (two of these have to go), READY comes */
+  duo_run(&d, 10000);
+  d.host_out_len += rnc_rnode_pull(&d.f.rn, d.host_out + d.host_out_len, sizeof(d.host_out) - d.host_out_len);
   CHECK(count_ready(d.host_out, d.host_out_len) > ready_before);
+}
+
+/* a host without flow control sends a burst: it is queued, not lost */
+static void test_burst_without_flow_control(void) {
+  static duo d;
+  uint8_t pkt[118];
+  unsigned i;
+  duo_init(&d);
+  fill_pattern(pkt, sizeof(pkt));
+  for (i = 0; i < 20; i++)
+    host_sends_packet(&d, pkt, sizeof(pkt));
+  CHECK_EQ(d.f.rn.stats.drops_queue, 0);
+  duo_run(&d, 30000);
+  CHECK_EQ(d.f.rn.li->stats.tx_packets, 20);
 }
 
 /* ---- boot window and radio preparation (Task 6) ----------------------------------- */
@@ -885,14 +902,15 @@ static void test_chip_limits(void) {
 /* Review fix 2: READY is owed whenever a full queue gets room again, whatever freed it */
 static void test_ready_after_queue_wipe(void) {
   static duo d;
-  uint8_t pkt[100];
+  uint8_t pkt[500];
   unsigned i;
+  const unsigned fit = RNC_LORA_TXQ_BYTES / sizeof(pkt);
   duo_init(&d);
   fill_pattern(pkt, sizeof(pkt));
-  for (i = 0; i < RNC_LORA_TXQ; i++)
+  for (i = 0; i < fit; i++)
     host_sends_packet(&d, pkt, sizeof(pkt));
   d.host_out_len = rnc_rnode_pull(&d.f.rn, d.host_out, sizeof(d.host_out));
-  CHECK_EQ(count_ready(d.host_out, d.host_out_len), RNC_LORA_TXQ - 1u); /* the queue is full */
+  CHECK_EQ(count_ready(d.host_out, d.host_out_len), fit - 1u); /* the queue is full */
   CHECK(set_u8(&d.f.rn, 4, 9)); /* a new setting wipes the queue: it did not go out */
   d.host_out_len = 0;
   duo_run(&d, 20);
@@ -916,6 +934,7 @@ int main(void) {
   test_data_before_radio_on();
   test_reset_drops_everything();
   test_flow_control();
+  test_burst_without_flow_control();
   test_reset_restores_default_budget();
   test_leave_and_reset();
   test_boot_window();
