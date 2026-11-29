@@ -1675,6 +1675,71 @@ static int flap_connect(uint16_t port) {
   CHECK(fcntl(fd, F_SETFL, O_NONBLOCK) == 0);
   return fd;
 }
+/* A fresh connection to the listener: 1 when it is served (still open), 0 when it is closed without service. */
+static int served(rnc_host *host, uint16_t port, uint64_t *now, int *keep) {
+  const int fd = flap_connect(port);
+  uint8_t byte;
+  ssize_t got = -1;
+  unsigned i;
+  for (i = 0; i < 20 && got < 0; ++i) {
+    CHECK(rnc_host_step(host, 5, 1700000000, *now += 10) == RNC_OK);
+    got = recv(fd, &byte, 1, 0);
+  }
+  if (got == 0 || !keep)
+    close(fd);
+  else
+    *keep = fd;
+  return got != 0;
+}
+/* BackboneInterface's client_limit and the blocked_ips list. */
+static void listen_limits_test(void) {
+  uint8_t key[64] = {0};
+  unsigned rng = 0, i;
+  uint64_t now = 100;
+  rnc_identity id;
+  rnc_node *node;
+  rnc_host *host;
+  rnc_host_config cfg = {0};
+  rnc_host_status status, plain;
+  char blocked[64];
+  int a = -1, b = -1;
+  CHECK(rnc_identity_from_private(&id, key) == RNC_OK);
+  node = rnc_node_new(&id, 0, random_bytes, &rng);
+  CHECK(node);
+  host = rnc_host_new(node);
+  CHECK(host);
+  cfg.kind = RNC_HOST_TCP_LISTEN;
+  cfg.address = "127.0.0.1";
+  cfg.client_limit = 2;
+  CHECK(rnc_host_add(host, 1, &cfg) == RNC_OK);
+  CHECK(rnc_host_get_status(host, 1, &status) == RNC_OK && status.bound_port);
+  CHECK(served(host, status.bound_port, &now, &a));
+  CHECK(served(host, status.bound_port, &now, &b));
+  CHECK(!served(host, status.bound_port, &now, NULL)); /* a third is turned away */
+  close(a);
+  for (i = 0; i < 20; ++i)
+    CHECK(rnc_host_step(host, 5, 1700000000, now += 10) == RNC_OK);
+  CHECK(served(host, status.bound_port, &now, &a)); /* a place has come free */
+  close(a);
+  close(b);
+  /* blocked addresses: refused by the listeners that heed the list, not by others */
+  CHECK(rnc_host_block_ip(host, "not an address") == RNC_INVALID);
+  CHECK(rnc_host_block_ip(host, "192.0.2.7") == RNC_OK && rnc_host_block_ip(host, "127.0.0.1") == RNC_OK);
+  cfg.client_limit = 0;
+  cfg.refuse_blocked = 1;
+  CHECK(rnc_host_add(host, 2, &cfg) == RNC_OK);
+  CHECK(rnc_host_get_status(host, 2, &plain) == RNC_OK && plain.bound_port);
+  CHECK(!served(host, plain.bound_port, &now, NULL));
+  CHECK(served(host, status.bound_port, &now, NULL)); /* listener 1 does not heed the list */
+  CHECK(rnc_host_get_status(host, 2, &plain) == RNC_OK && plain.blocked_ips == 2);
+  CHECK(rnc_host_get_status(host, 1, &status) == RNC_OK && status.blocked_ips == 0);
+  CHECK(rnc_host_blocked_ip(host, 2, 0, blocked, sizeof(blocked)) == RNC_OK && !strcmp(blocked, "192.0.2.7"));
+  CHECK(rnc_host_blocked_ip(host, 2, 1, blocked, sizeof(blocked)) == RNC_OK && !strcmp(blocked, "127.0.0.1"));
+  CHECK(rnc_host_blocked_ip(host, 2, 2, blocked, sizeof(blocked)) == RNC_AGAIN);
+  rnc_host_free(host);
+  rnc_node_free(node);
+  puts("host listener limits tests passed");
+}
 static void fast_flap_test(void) {
   uint8_t key[64] = {0};
   unsigned rng = 0, i, round;
@@ -2351,6 +2416,8 @@ int main(int argc, char **argv) {
     pipe_test();
   else if (!strcmp(argv[1], "ax25"))
     ax25_test();
+  else if (!strcmp(argv[1], "listen_limits"))
+    listen_limits_test();
   else if (!strcmp(argv[1], "fast_flap"))
     fast_flap_test();
   else if (!strcmp(argv[1], "connect_late_clock"))

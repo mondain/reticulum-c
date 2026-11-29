@@ -75,6 +75,7 @@ typedef struct node_interface {
   rnc_tunnel_peer peer;
   double dst_cost, pr_cost; /* required stamp costs; negative means the node's policy */
   uint64_t filtered_announces, filtered_requests;
+  unsigned hop_limit; /* this interface's hop_limiter; 0: none */
 } node_interface;
 typedef struct node_known {
   int used;
@@ -208,6 +209,11 @@ struct rnc_node {
   node_held held[RNC_NODE_HELD];
   node_known known[RNC_NODE_KNOWN];
   node_blackhole blackhole[RNC_NODE_BLACKHOLE];
+  /* the [filter] settings */
+  unsigned hop_limit;
+  int required_only;
+  uint8_t ignored_types[RNC_NODE_TYPE_FILTERS][10], allowed_types[RNC_NODE_TYPE_FILTERS][10];
+  size_t ignored_count, allowed_count;
   const rnc_packet *input_packet;
   unsigned input_class; /* RNC_INPUT_* of the last rnc_node_input */
   int releasing;
@@ -484,6 +490,7 @@ rnc_node *rnc_node_new(const rnc_identity *identity, int transport,
       n->has_identity = 1;
     }
     n->transport = !!transport;
+    n->hop_limit = 128u;
     n->random = random;
     n->random_context = context;
     n->stamps.enabled = 1;
@@ -583,6 +590,7 @@ rnc_result rnc_node_interface_policy(rnc_node *n, uint32_t id,
   i->recursive = policy->recursive_path_requests != 0;
   i->no_from_internal = policy->no_announces_from_internal != 0;
   i->to_internal = policy->announces_to_internal != 0;
+  i->hop_limit = policy->hop_limit;
   i->gravity = policy->gravity;
   i->ingress = policy->ingress;
   return RNC_OK;
@@ -1968,6 +1976,39 @@ static int announce_awaited(const rnc_node *n, const uint8_t destination[16], ui
       return 1;
   return 0;
 }
+static int type_listed(const uint8_t (*list)[10], size_t count, const uint8_t *name_hash) {
+  size_t i;
+  for (i = 0; i < count; ++i)
+    if (!memcmp(list[i], name_hash, 10))
+      return 1;
+  return 0;
+}
+rnc_result rnc_node_hop_limit(rnc_node *n, unsigned limit) {
+  if (!n || limit > 128u)
+    return RNC_INVALID;
+  n->hop_limit = limit;
+  return RNC_OK;
+}
+rnc_result rnc_node_filter_type(rnc_node *n, const uint8_t name_hash[10], int allow) {
+  uint8_t (*list)[10];
+  size_t *count;
+  if (!n || !name_hash)
+    return RNC_INVALID;
+  list = allow ? n->allowed_types : n->ignored_types;
+  count = allow ? &n->allowed_count : &n->ignored_count;
+  if (type_listed((const uint8_t (*)[10])list, *count, name_hash))
+    return RNC_OK;
+  if (*count == RNC_NODE_TYPE_FILTERS)
+    return RNC_NO_SPACE;
+  memcpy(list[(*count)++], name_hash, 10);
+  return RNC_OK;
+}
+rnc_result rnc_node_required_only(rnc_node *n, int on) {
+  if (!n)
+    return RNC_INVALID;
+  n->required_only = on != 0;
+  return RNC_OK;
+}
 static rnc_result announced(rnc_node *n, uint32_t ingress, rnc_packet *p,
                             uint64_t unix_seconds, uint64_t now) {
   rnc_announce a;
@@ -1980,6 +2021,20 @@ static rnc_result announced(rnc_node *n, uint32_t ingress, rnc_packet *p,
   uint8_t jitter[2];
   int update, stamped;
   double link_cost;
+  /* the type filters look only at the name hash, after the 64 byte key, before any signature is checked */
+  if (p->data_size >= 74u) {
+    const uint8_t *name_hash = p->data + 64;
+    node_interface *in = interface(n, ingress);
+    if (type_listed((const uint8_t (*)[10])n->ignored_types, n->ignored_count, name_hash))
+      return RNC_OK; /* ignored: not even counted, as the reference */
+    /* a local program's own announce has made no hop yet */
+    if (n->required_only && in && !(in->local && p->hops == 0) &&
+        !type_listed((const uint8_t (*)[10])n->allowed_types, n->allowed_count, name_hash)) {
+      in->filtered_announces++;
+      n->input_class = RNC_INPUT_FILTERED;
+      return RNC_OK;
+    }
+  }
   if (n->stamps.enabled && n->stamps.enforce_announces && !announce_stamp_prefilter(n, interface(n, ingress), p)) {
     node_interface *in = interface(n, ingress);
     if (in)
@@ -2722,6 +2777,9 @@ rnc_result rnc_node_input(rnc_node *n, uint32_t ingress,
    * learned and never passed on. Everything else keeps the stricter 127 bound. */
   if (p.hops >= (type == RNC_ANNOUNCE ? 128u : 127u))
     return RNC_PROTOCOL;
+  /* the reference's hop limiter, on the hops as they arrived: such a packet is dropped, and that is no error */
+  if (p.hops >= n->hop_limit || (interface(n, ingress)->hop_limit && p.hops >= interface(n, ingress)->hop_limit))
+    return RNC_OK;
   if (!interface(n, ingress)->local)
     p.hops++;
   destination = (p.flags >> 2) & 3u;

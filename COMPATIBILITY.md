@@ -1443,3 +1443,26 @@ Library: `rnc_node_interface_ingress`, `rnc_host_blocked_ip`, and new fields in 
 Verified with `reticulum_node_ingress_state`, `reticulum_node_process_status_options` (a flood and repeated
 short connections against a daemon) and `reticulum_node_process_status_options_rns` (the unmodified
 `rnstatus -a -A -P -b -t -p`).
+
+## Filters and limits (RNS 1.6)
+
+- `[filter] hop_limiter` (0 to 128) and `hop_limiter` on an interface: a packet
+  that has made that many hops or more when it arrives is dropped. As in the
+  reference, a global value of 0 drops everything.
+- `[filter] ignored_types`: announces of those destination types (names, or
+  `<20 hex digits>` of a name hash) are dropped, also from local programs.
+- `[filter] required_only` with `allowed_types`: only announces of allowed types
+  and local programs' own are taken; others count as filtered. The reference also
+  takes types a local program has asked for over the shared instance; that
+  request is not implemented here, so list them in `allowed_types`.
+- Up to 32 types each (4 on microcontrollers). A value that cannot be read is a
+  configuration error; the reference logs it and goes on.
+- `BackboneInterface` listeners: `client_limit` (default 500, and this host holds
+  at most `RNC_HOST_SLOTS` interfaces anyway), and the addresses in a
+  `blocked_ips` file beside the configuration file are refused. They appear in
+  `blocked_ips` in the interface statistics. As in the reference,
+  `TCPServerInterface` has neither.
+- Not provided: the reference's SQLite storage (this implementation keeps its own
+  state files), and its path table culling and sharding, which manage tables far
+  larger than this node's fixed one.
+

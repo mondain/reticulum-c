@@ -827,6 +827,83 @@ static void drops(void) {
   CHECK(rnc_node_drop_announce_queues(n) == 0u);
   rnc_node_free(n);
 }
+/* 1 when node n learns a path from this announce (as heard on iface) with `wire` hops on it. */
+static int learns(rnc_node *n, uint32_t iface, const char *name, uint8_t wire, rnc_packet *out) {
+  rnc_identity src = identity();
+  rnc_packet a;
+  rnc_route route;
+  static uint64_t now = 1000;
+  CHECK(rnc_announce_create(&src, name, NULL, 0, 1000, rng, NULL, &a) == RNC_OK);
+  a.hops = wire;
+  CHECK(rnc_node_input(n, iface, &a, 1000, now += 10000) == RNC_OK);
+  discard(n);
+  if (out)
+    *out = a;
+  return rnc_node_lookup(n, a.destination, now, &route) == RNC_OK;
+}
+/* The reference's hop limiter: a packet that has made `limit` hops or more is dropped on arrival, per interface
+ * (0: none) and for the whole node (0..128; 0 drops everything). */
+static void hop_filter(void) {
+  rnc_identity self = identity();
+  rnc_node *n = rnc_node_new(&self, 1, rng, NULL);
+  rnc_interface_policy policy = {0};
+  CHECK(n && rnc_node_add_interface(n, 1, 1000000) == RNC_OK && rnc_node_add_interface(n, 2, 1000000) == RNC_OK);
+  CHECK(learns(n, 1, "hop.a", 100, NULL));
+  policy.mode = RNC_MODE_FULL;
+  policy.hop_limit = 4;
+  CHECK(rnc_node_interface_policy(n, 1, &policy) == RNC_OK);
+  CHECK(learns(n, 1, "hop.b", 3, NULL));
+  CHECK(!learns(n, 1, "hop.c", 4, NULL));
+  CHECK(learns(n, 2, "hop.d", 4, NULL)); /* the other interface has no limit */
+  CHECK(rnc_node_hop_limit(n, 2) == RNC_OK);
+  CHECK(learns(n, 2, "hop.e", 1, NULL));
+  CHECK(!learns(n, 2, "hop.f", 2, NULL));
+  CHECK(!learns(n, 1, "hop.g", 3, NULL)); /* the smaller of the two applies */
+  CHECK(rnc_node_hop_limit(n, 0) == RNC_OK);
+  CHECK(!learns(n, 2, "hop.h", 0, NULL));
+  CHECK(rnc_node_hop_limit(n, 129) == RNC_INVALID);
+  rnc_node_free(n);
+}
+static void name_of(const char *text, uint8_t out[10]) {
+  uint8_t full[32];
+  CHECK(rnc_hash(text, strlen(text), full) == RNC_OK);
+  memcpy(out, full, 10);
+}
+/* [filter] ignored_types, allowed_types and required_only: announces are dropped by their destination's name. */
+static void type_filter(void) {
+  rnc_identity self = identity();
+  rnc_node *n = rnc_node_new(&self, 1, rng, NULL);
+  uint8_t spam[10], wanted[10];
+  uint64_t filtered = 0;
+  unsigned i;
+  CHECK(n && rnc_node_add_interface(n, 1, 1000000) == RNC_OK && rnc_node_add_interface(n, 2, 1000000) == RNC_OK &&
+        rnc_node_local_interface(n, 2, 1) == RNC_OK);
+  name_of("filter.spam", spam);
+  name_of("filter.wanted", wanted);
+  CHECK(rnc_node_filter_type(n, spam, 0) == RNC_OK);
+  CHECK(!learns(n, 1, "filter.spam", 0, NULL));
+  CHECK(!learns(n, 2, "filter.spam", 0, NULL)); /* from a local program too, as the reference */
+  CHECK(learns(n, 1, "filter.other", 0, NULL));
+  CHECK(rnc_node_interface_filtered(n, 1, &filtered) == RNC_OK && filtered == 0); /* ignored, not counted */
+  CHECK(rnc_node_filter_type(n, wanted, 1) == RNC_OK);
+  CHECK(rnc_node_required_only(n, 1) == RNC_OK);
+  CHECK(learns(n, 1, "filter.wanted", 0, NULL));
+  CHECK(!learns(n, 1, "filter.other", 0, NULL));
+  CHECK(rnc_node_interface_filtered(n, 1, &filtered) == RNC_OK && filtered == 1);
+  CHECK(learns(n, 2, "filter.other", 0, NULL)); /* a local program's own announce is always taken */
+  CHECK(!learns(n, 1, "filter.spam", 0, NULL));
+  /* room for a fair number of types, then refused */
+  for (i = 0; i < 1000; ++i) {
+    uint8_t h[10] = {0};
+    h[0] = 1;
+    h[1] = (uint8_t)(i >> 8);
+    h[2] = (uint8_t)i;
+    if (rnc_node_filter_type(n, h, 0) != RNC_OK)
+      break;
+  }
+  CHECK(i >= 8 && i < 1000);
+  rnc_node_free(n);
+}
 /* Destination.accepts_links: link requests to a destination that does not
  * accept them are dropped before the application sees them. */
 static void accepts_links(void) {
@@ -898,6 +975,10 @@ int main(int argc, char **argv) {
     announce_hop_limit();
   else if (!strcmp(argv[1], "drops"))
     drops();
+  else if (!strcmp(argv[1], "hop_filter"))
+    hop_filter();
+  else if (!strcmp(argv[1], "type_filter"))
+    type_filter();
   else if (!strcmp(argv[1], "gravity"))
     gravity();
   else if (!strcmp(argv[1], "accepts_links"))

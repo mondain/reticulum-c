@@ -153,6 +153,12 @@ typedef struct rnc_host_config {
   int gravity;                  /* see rnc_interface_policy */
   rnc_ingress_policy ingress;   /* zero = reference defaults */
   rnc_fast_flap fast_flap;      /* TCP_LISTEN only; off by default */
+  /* TCP_LISTEN: accept no more than this many clients at a time (0: no limit but the host's own), and refuse the
+   * addresses given to rnc_host_block_ip(). */
+  size_t client_limit;
+  int refuse_blocked;
+  /* The reference's per interface hop_limiter (see rnc_interface_policy); 0: none. */
+  unsigned hop_limit;
   /* TCP_CONNECT: retry pacing and limits (0 = reference defaults: 5 s wait,
    * unlimited tries, 5 s connect timeout); kiss_framing uses KISS data frames
    * instead of HDLC. prefer_ipv6 picks an IPv6 address when a name has both. */
@@ -304,6 +310,10 @@ typedef struct rnc_host_totals {
   uint64_t rx_bytes, tx_bytes, filtered_bytes, link_rx_bytes, link_tx_bytes;
   uint64_t rx_packets, tx_packets; /* received and not discarded, and sent */
 } rnc_host_totals;
+/* An address, IPv4 or IPv6 in numbers, that listeners with refuse_blocked turn away for as long as the host lives.
+ * RNC_INVALID when it is not one, RNC_NO_SPACE when the list (RNC_HOST_BLOCKED) is full. */
+#define RNC_HOST_BLOCKED 64u
+rnc_result rnc_host_block_ip(rnc_host *host, const char *address);
 /* The index-th address a listening interface is refusing for flapping; RNC_AGAIN past the last one. */
 rnc_result rnc_host_blocked_ip(const rnc_host *host, uint32_t interface_id, size_t index, char *out, size_t size);
 rnc_result rnc_host_get_totals(const rnc_host *host, rnc_host_totals *totals);

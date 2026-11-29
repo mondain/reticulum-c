@@ -7570,6 +7570,125 @@ static void i2p_status(const char *exe, const char *fake, const char *ctl, const
   puts("node I2P status tests passed");
 }
 
+/* A TCP connection to the daemon from a given loopback address (Linux has all of 127/8). */
+static int connect_from(const char *source, unsigned port) {
+  struct sockaddr_in a;
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  CHECK(fd >= 0);
+  memset(&a, 0, sizeof(a));
+  a.sin_family = AF_INET;
+  CHECK(inet_pton(AF_INET, source, &a.sin_addr) == 1 && !bind(fd, (struct sockaddr *)&a, sizeof(a)));
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  a.sin_port = htons((uint16_t)port);
+  CHECK(!connect(fd, (struct sockaddr *)&a, sizeof(a)));
+  return fd;
+}
+/* 1 while the daemon keeps the connection, 0 once it has closed it */
+static int kept(int fd) {
+  struct pollfd p = {fd, POLLIN, 0};
+  uint8_t byte;
+  if (poll(&p, 1, 300) <= 0)
+    return 1;
+  return recv(fd, &byte, 1, MSG_PEEK) > 0;
+}
+/* Sends an announce of destination type `name` with `hops` on it; its address in hex. */
+static void feed_announce(int fd, const char *name, uint8_t hops, uint8_t seed, char hex[33]) {
+  uint8_t key[64] = {0}, raw[RNC_MAX_MTU], framed[RNC_HOST_FRAME_MAX];
+  unsigned entropy = seed, k;
+  rnc_identity who;
+  rnc_packet a;
+  size_t raw_size, framed_size;
+  key[40] = seed; /* in the signing key, where no bit is clamped away: each seed another sender */
+  CHECK(rnc_identity_from_private(&who, key) == RNC_OK &&
+        rnc_announce_create(&who, name, NULL, 0, (uint64_t)time(NULL), rng, &entropy, &a) == RNC_OK);
+  a.hops = hops;
+  CHECK(rnc_packet_encode(&a, raw, sizeof(raw), &raw_size) == RNC_OK &&
+        rnc_host_frame_encode(RNC_HOST_HDLC, 0, raw, raw_size, framed, sizeof(framed), &framed_size) == RNC_OK);
+  CHECK(write(fd, framed, framed_size) == (ssize_t)framed_size);
+  for (k = 0; k < 16; ++k)
+    CHECK(snprintf(hex + 2 * k, 3, "%02x", a.destination[k]) == 2);
+}
+static int path_appears(const char *admin, const char *hex) {
+  unsigned i;
+  for (i = 0; i < 20; ++i) {
+    if (admin_has_path(admin, hex))
+      return 1;
+    live_sleep(50);
+  }
+  return 0;
+}
+/* [filter], per interface hop_limiter, BackboneInterface's client_limit and the blocked_ips file. */
+static void filters(const char *exe) {
+  char dir[] = "/tmp/rnc-filters-XXXXXX", cfg[300], key[300], admin[300], blocked[300], text[1600], id[33], hex[33];
+  const unsigned open_port = unused_port(), limited = unused_port(), narrow = unused_port();
+  int fd, a, b, c, d;
+  pid_t p;
+  FILE *f;
+  CHECK(mkdtemp(dir));
+  CHECK(snprintf(cfg, sizeof(cfg), "%s/config", dir) > 0 && snprintf(key, sizeof(key), "%s/identity", dir) > 0);
+  CHECK(snprintf(admin, sizeof(admin), "%s/admin", dir) > 0 && snprintf(blocked, sizeof(blocked), "%s/blocked_ips", dir) > 0);
+  /* what cannot be understood is refused */
+  config_file(cfg, "[reticulum]\nshare_instance = No\n[filter]\nhop_limiter = many\n");
+  CHECK(run_check(exe, cfg) == 2);
+  config_file(cfg, "[reticulum]\nshare_instance = No\n[filter]\nignored_types = <1234>\n");
+  CHECK(run_check(exe, cfg) == 2);
+  CHECK(snprintf(text, sizeof(text),
+                 "[reticulum]\nenable_transport = No\nshare_instance = No\n"
+                 "[filter]\nhop_limiter = 5\nignored_types = filter.spam, filter.noise\n"
+                 "[interfaces]\n"
+                 "[[Open]]\ntype = TCPServerInterface\nlisten_ip = 127.0.0.1\nlisten_port = %u\n"
+                 "[[Limited]]\ntype = BackboneInterface\nlisten_ip = 127.0.0.1\nport = %u\nclient_limit = 2\n"
+                 "[[Narrow]]\ntype = TCPServerInterface\nlisten_ip = 127.0.0.1\nlisten_port = %u\nhop_limiter = 2\n",
+                 open_port, limited, narrow) > 0);
+  config_file(cfg, text);
+  f = fopen(blocked, "w");
+  CHECK(f && fputs("# not these\n127.0.0.9\nnot an address\n", f) >= 0 && !fclose(f));
+  CHECK(run_check(exe, cfg) == 0);
+  p = start(exe, cfg, key, admin, &fd);
+  ready_line(fd, id);
+  /* announces: ignored types and too many hops are not learned */
+  a = connect_from("127.0.0.1", open_port);
+  b = connect_from("127.0.0.1", narrow);
+  live_sleep(200);
+  feed_announce(a, "filter.good", 4, 21, hex);
+  CHECK(path_appears(admin, hex));
+  feed_announce(a, "filter.good", 5, 22, hex);
+  CHECK(!path_appears(admin, hex));
+  feed_announce(a, "filter.spam", 0, 23, hex);
+  CHECK(!path_appears(admin, hex));
+  feed_announce(a, "filter.noise", 0, 24, hex);
+  CHECK(!path_appears(admin, hex));
+  feed_announce(b, "filter.good", 1, 25, hex);
+  CHECK(path_appears(admin, hex));
+  feed_announce(b, "filter.good", 2, 26, hex);
+  CHECK(!path_appears(admin, hex));
+  close(a);
+  close(b);
+  /* the backbone listener: two clients at a time, and never a blocked address; the others take it */
+  a = connect_from("127.0.0.2", limited);
+  CHECK(kept(a));
+  b = connect_from("127.0.0.3", limited);
+  CHECK(kept(b));
+  c = connect_from("127.0.0.4", limited);
+  CHECK(!kept(c));
+  close(a);
+  live_sleep(300);
+  d = connect_from("127.0.0.9", limited);
+  CHECK(!kept(d));
+  close(d);
+  d = connect_from("127.0.0.9", open_port);
+  CHECK(kept(d));
+  close(d);
+  d = connect_from("127.0.0.4", limited);
+  CHECK(kept(d));
+  close(b);
+  close(c);
+  close(d);
+  stop(p, fd);
+  remove_tree(dir);
+  puts("node filter and limit tests passed");
+}
+
 static void make_dirs(const char *path) {
   char part[400];
   size_t i;
@@ -8617,6 +8736,8 @@ int main(int argc, char **argv) {
     ctl_rnsd(argv[3], argv[4], argv[5]);
   else if (!strcmp(argv[2], "backbone_device") && argc == 3)
     backbone_device(argv[1]);
+  else if (!strcmp(argv[2], "filters"))
+    filters(argv[1]);
   else if (!strcmp(argv[2], "i2p_status") && argc == 5)
     i2p_status(argv[1], argv[3], argv[4], NULL, NULL);
   else if (!strcmp(argv[2], "i2p_status_ref") && argc == 7)

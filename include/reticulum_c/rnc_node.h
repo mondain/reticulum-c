@@ -150,7 +150,19 @@ typedef struct rnc_interface_policy {
    * gravity, with no more hops, moves the path there. */
   int gravity;
   rnc_ingress_policy ingress;
+  /* The reference's per interface hop_limiter: a packet that has made this many hops or more on arrival is dropped.
+   * 0: no limit of this interface's own. */
+  unsigned hop_limit;
 } rnc_interface_policy;
+/* The reference's [filter] hop_limiter, for every interface: 0 (drops everything) to 128 (the default). */
+rnc_result rnc_node_hop_limit(rnc_node *node, unsigned limit);
+/* The reference's [filter] ignored_types (allow 0) and allowed_types (allow 1): destination types named by their
+ * 10 byte name hash. An ignored type's announces are dropped. Allowed types matter with required_only. RNC_NO_SPACE
+ * when the table of either is full. */
+rnc_result rnc_node_filter_type(rnc_node *node, const uint8_t name_hash[10], int allow);
+/* The reference's [filter] required_only: take only announces of allowed types, and a local program's own. Others
+ * are counted in rnc_node_interface_filtered(). */
+rnc_result rnc_node_required_only(rnc_node *node, int on);
 rnc_result rnc_node_interface_policy(rnc_node *node, uint32_t interface_id,
                                      const rnc_interface_policy *policy);
 rnc_result rnc_node_remove_interface(rnc_node *node, uint32_t interface_id);
@@ -350,6 +362,9 @@ rnc_result rnc_node_tunnel_at(const rnc_node *node, size_t index,
  * rnc_node_tick. The table holds RNC_NODE_BLACKHOLE entries. */
 #ifndef RNC_NODE_BLACKHOLE
 #define RNC_NODE_BLACKHOLE 256
+#endif
+#ifndef RNC_NODE_TYPE_FILTERS
+#define RNC_NODE_TYPE_FILTERS 32u /* destination types ignored, and as many allowed */
 #endif
 #define RNC_BLACKHOLE_REASON 64
 typedef struct rnc_blackhole_entry {
