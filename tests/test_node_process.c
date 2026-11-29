@@ -6118,7 +6118,9 @@ static void tool_stamps(const char *exe, const char *cp, const char *x, const ch
     la[12] = "0"; /* -b 0: announce once, so a later sender has to ask for the path */
     listener = stamp_listener(cp, la, &lfd, dest, lout, sizeof(lout), 1);
     CHECK(!strstr(lout, "Generating announce stamp"));
-    usleep(1500000);
+    /* The node repeats the announce some seconds after hearing it (about 6 s after the listener starts), and whoever
+     * is connected then learns the path without asking. An unstamped sender must start after that. */
+    usleep(8000000);
     /* a sender's path request is filtered when it does not stamp; a stamped one is answered */
     CHECK(run_cp(cp, out, sizeof(out), unstamped) != 0 && !strstr(out, "Transfer complete"));
     CHECK(run_cp(cp, out, sizeof(out), send) == 0 && strstr(out, "Transfer complete"));
@@ -6187,7 +6189,7 @@ static void tool_stamps(const char *exe, const char *cp, const char *x, const ch
     config_file(fcfg, text);
     front = start(exe, fcfg, fkey, fadmin, &ffd);
     ready_line(ffd, identity);
-    usleep(1500000);
+    usleep(8000000); /* past the repeat of the announce, as above */
     CHECK(ctl_run(ctl, out, sizeof(out), "path", dest, "--port", port_arg, "--data-port", data_arg, "--identity",
                   fkey, "-w", "4", "--stamp-value", "0", NULL) != 0);
     CHECK(ctl_run(ctl, out, sizeof(out), "path", dest, "--port", port_arg, "--data-port", data_arg, "--identity",
