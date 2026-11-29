@@ -35,15 +35,6 @@ jobs:
           ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: ctest --test-dir build --output-on-failure
-  macos:
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          persist-credentials: false
-      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
-      - run: cmake --build build
-      - run: ctest --test-dir build --output-on-failure
   # Microcontroller firmware: the version check and the host test of the firmware logic,
   # the ESP-IDF builds (esp32, esp32s3, in the pinned Docker image) and the PlatformIO
   # builds (two board groups, with the PlatformIO packages cached). The build scripts are

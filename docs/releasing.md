@@ -52,8 +52,9 @@ is a separate publication and can include changes not yet in a tagged release.
    ```
 
 3. The tag push also runs the reference Python RNS and Leviculum interoperability
-   workflows (rns-interop.yml, leviculum-interop.yml). They run on tags and on demand,
-   not on every push or pull request, so a release is the normal point to see them.
+   workflows (rns-interop.yml, leviculum-interop.yml) and the macOS build and tests
+   (macos.yml). They run on tags and on demand, not on every push or pull request, so a
+   release is the normal point to see them.
    The Release workflow (.github/workflows/release.yml) runs on the tag push
    and on nothing else that creates a release. Its first job, `version`, runs
    check-version.sh with the tag and stops the whole workflow unless the tag and
