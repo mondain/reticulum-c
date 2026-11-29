@@ -220,23 +220,37 @@ static int lora_start(const rnc_mcu_cfg *cfg) {
 
 // ----------------------------------------------------------- transport -------
 // Writes to the host. On the ESP32-S3's built-in USB Serial/JTAG port the core's driver (arduino-esp32 2.0.17,
-// HWCDC) moves queued bytes into the 64 byte hardware buffer without looking at how many it accepted, so whatever
-// does not fit is lost: packets reached the host with pieces missing. Hand it less than a buffer at a time and wait
-// until the host has taken that before the next piece.
+// HWCDC) loses output two ways: its interrupt handler fills the 64 byte hardware buffer without looking at how many
+// bytes it accepted, and when it briefly takes the host for gone (a timing heuristic) flush() discards everything
+// queued, so a whole short frame, such as an RNode's "ready", can vanish. So the driver is not used to send: the
+// hardware buffer is filled here, by one writer, which counts what it accepted. Pieces stay under the buffer's size
+// so that each ends its USB transfer. A host that stops reading is given 100 ms.
 #if defined(ARDUINO_ARCH_ESP32) && ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT
 #define HOST_PIECE 63u
 static size_t host_write(const uint8_t *data, size_t size) {
+  static bool drained = false;
+  if (!drained) { // boot and console text the driver still holds goes first
+    Serial.flush();
+    drained = true;
+  }
   size_t done = 0;
+  uint32_t began = millis();
+  unsigned waits = 0;
   while (done < size) {
+    if (!usb_serial_jtag_ll_txfifo_writable()) { // until the host has read the last piece
+      if (millis() - began >= 100u)
+        break;
+      if (++waits < 50u)
+        delayMicroseconds(20);
+      else
+        delay(1);
+      continue;
+    }
     const size_t piece = size - done < HOST_PIECE ? size - done : HOST_PIECE;
-    const size_t sent = Serial.write(data + done, piece);
-    Serial.flush(); // out of the driver's queue and into the hardware buffer
-    const uint32_t began = millis();
-    while (!usb_serial_jtag_ll_txfifo_writable() && millis() - began < 100u) // until the host has read it
-      delay(1);
-    done += sent;
-    if (sent < piece)
-      break;
+    done += usb_serial_jtag_ll_write_txfifo(data + done, (uint32_t)piece);
+    usb_serial_jtag_ll_txfifo_flush();
+    began = millis();
+    waits = 0;
   }
   return done;
 }
