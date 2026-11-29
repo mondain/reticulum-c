@@ -362,6 +362,9 @@ enum {
 #define WEAVE_HANDSHAKE_MS 2000u
 #define WEAVE_PEER_TIMEOUT_MS 20000u
 #define WEAVE_RETRY_MS 5000u
+/* RNode flow control: see ready_wait_ms(). RNODE_PACKET_MAX is the largest packet the firmware sends. */
+#define RNODE_READY_WAIT_MS 30000u
+#define RNODE_PACKET_MAX 508u
 #define WEAVE_DEDUPE_SLOTS 48u
 #define WEAVE_DEDUPE_TTL_MS 750u
 /* AutoInterface: the devices in use, looked over again every PEER_JOB_INTERVAL of the reference */
@@ -3947,6 +3950,13 @@ static void multi_station_id(rnc_host *h, host_interface *dev) {
   if (queued)
     dev->first_tx_set = 0; /* restarts with the next ordinary transmission */
 }
+/* How long an RNode with flow control may stay silent about being ready. The reference waits for ever, so one lost
+ * "ready" ends all sending. Here the wait ends after a time well past what a working radio needs: 30 seconds, or on a
+ * slow one the air time of four full packets. */
+static uint64_t ready_wait_ms(const host_interface *f) {
+  const uint64_t four = (uint64_t)RNODE_PACKET_MAX * 8000u * 4u / (f->bitrate ? f->bitrate : 1u);
+  return four > RNODE_READY_WAIT_MS ? four : RNODE_READY_WAIT_MS;
+}
 static rnc_result flush_interface(rnc_host *h, host_interface *f) {
   host_frame *q;
   host_interface *socket_owner = f;
@@ -3981,7 +3991,7 @@ static rnc_result flush_interface(rnc_host *h, host_interface *f) {
   }
   q = &f->queue[index];
   if (f->status.kind == RNC_HOST_RNODE && !q->control &&
-      (!f->status.radio_ready || (f->flow_control && !f->ready)))
+      (!f->status.radio_ready || (f->flow_control && !f->ready && h->now < f->lock_at + ready_wait_ms(f))))
     return RNC_OK;
   if (TNC_KIND(f->status.kind) && !q->control && f->flow_control &&
       !f->ready) {
@@ -4052,8 +4062,10 @@ static rnc_result flush_interface(rnc_host *h, host_interface *f) {
     if (q->announce)
       f->next_announce = h->now + duration * 50u;
     if (q->beacon) {
-      if (f->flow_control)
+      if (f->flow_control) {
         f->ready = 0;
+        f->lock_at = h->now;
+      }
     } else if (!q->control) {
       /* a Multi device keeps the one timer for its radios */
       host_interface *timed = f->multi_sub ? find_interface(h, f->status.parent_id) : f;
