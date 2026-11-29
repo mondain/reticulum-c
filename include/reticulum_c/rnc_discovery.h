@@ -80,6 +80,10 @@ rnc_result rnc_discovery_hash(const rnc_discovery_info *info, uint8_t hash[32]);
 /* SHA256 of "<reachable_on>:<port>": identifies the endpoint to connect to. */
 rnc_result rnc_discovery_endpoint_hash(const rnc_discovery_info *info,
                                        uint8_t hash[32]);
+/* 1 when the announce names the reference implementation ("RNS") at RNC_DISCOVERY_AUTOCONNECT_MIN_VERSION or later,
+ * which is what the reference auto-connects to unless told to accept unverified implementations. */
+#define RNC_DISCOVERY_AUTOCONNECT_MIN_VERSION "1.5.7"
+int rnc_discovery_autoconnect_verified(const rnc_discovery_info *info);
 /* ---- discovered interface records ---- */
 #define RNC_DISCOVERY_THRESHOLD_UNKNOWN (24u * 60u * 60u)
 #define RNC_DISCOVERY_THRESHOLD_STALE (3u * 24u * 60u * 60u)

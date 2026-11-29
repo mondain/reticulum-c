@@ -1436,6 +1436,8 @@ static int read_config(const char *path, config *c) {
         }
         if (!strcmp(s, "enable_transport"))
           c->transport = b;
+        else if (!strcmp(s, "static_transport_identity"))
+          ; /* the reference's: this daemon's transport identity is always the stored one */
         else if (!strcmp(s, "share_instance"))
           c->share = b;
         else if (!strcmp(s, "enable_remote_management"))
