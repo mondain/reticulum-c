@@ -1317,7 +1317,7 @@ static void templates(void) {
   snprintf(p, sizeof(p), "%s/base.mu", dir);
   write_file(p, "NODE={NODE_NAME} V={VERSION}\n{NAVIGATION}|{PAGE_CONTENT}|{GEN_TIME}");
   t = P(pg_h_index, carol, NULL);
-  HAS(t, "NODE=Anonymous Git Node V=");
+  HAS(t, "NODE=Anonymous Git Node V=" RNC_VERSION_STRING "\n"); /* this release, as the reference shows its own */
   HAS(t, ">> Custom front\n");
   HAS(t, "(1 repository)");
   HAS(t, "|Generated in ");

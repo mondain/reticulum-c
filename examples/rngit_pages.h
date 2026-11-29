@@ -23,7 +23,7 @@
 #include "rngit_pagegit.h"
 
 
-#define PG_VERSION "1.5.5-c"
+#define PG_VERSION RNC_VERSION_STRING
 #define PG_MAX_RENDER_WIDTH 100
 #define PG_TAB "   "
 #define PG_NODE_APP "nomadnetwork.node"
