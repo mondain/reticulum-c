@@ -2,7 +2,7 @@
 
 ## Current status
 
-Latest release: 0.9.1 (2026-11-29). The entries below are the 2026-11-14 snapshot. Hardware checked since then is
+Latest release: 0.9.2 (2026-11-29). The entries below are the 2026-11-14 snapshot. Hardware checked since then is
 recorded with dates in "Bench record" in [mcu/README.md](../mcu/README.md) (T-Echo, T-Beam Supreme, XIAO nRF52840,
 a Raspberry Pi gateway over Wi-Fi HaLow and LoRa) and in [COMPATIBILITY.md](../COMPATIBILITY.md); the reference
 Python RNS and Leviculum interoperability jobs run on tags and on demand, not on every push.
