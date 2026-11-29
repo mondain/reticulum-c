@@ -332,20 +332,29 @@ static void network(const char *exe) {
   puts("node process tests passed");
 }
 
+/* A port nothing is listening on, and none this process has handed out before: the sockets here are closed at once, so
+ * the system may offer the same port again, and a test that asks for several would then give two listeners one port. */
 static unsigned unused_port(void) {
-  struct sockaddr_in addr;
-  socklen_t size = sizeof(addr);
-  unsigned port;
-  int fd = socket(AF_INET, SOCK_STREAM, 0);
-  CHECK(fd >= 0);
-  memset(&addr, 0, sizeof(addr));
-  addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  CHECK(!bind(fd, (struct sockaddr *)&addr, sizeof(addr)) &&
-        !getsockname(fd, (struct sockaddr *)&addr, &size));
-  port = ntohs(addr.sin_port);
-  close(fd);
-  return port;
+  static uint8_t given[65536];
+  unsigned port, tries;
+  for (tries = 0; tries < 1000; ++tries) {
+    struct sockaddr_in addr;
+    socklen_t size = sizeof(addr);
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(fd >= 0);
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(!bind(fd, (struct sockaddr *)&addr, sizeof(addr)) && !getsockname(fd, (struct sockaddr *)&addr, &size));
+    port = ntohs(addr.sin_port);
+    close(fd);
+    if (!given[port]) {
+      given[port] = 1;
+      return port;
+    }
+  }
+  CHECK(!"no unused port");
+  return 0;
 }
 /* The PYTHONPATH of an oracle process that announces: the reference checkout first, then what the test environment
  * already carries, which is where tests/oracle_env comes from (cheap stamps for the oracle, see its sitecustomize.py).
@@ -5454,9 +5463,30 @@ static void tunnel_peers(const char *exe, const char *ctl, const char *reference
 }
 
 /* ---- reticulum-c-cp (rncp compatible file transfer) --------------------- */
+/* Starts one of the tools. A listener of this project's that is not given a stamp value is started with none: by default
+ * it first computes an announce stamp, which takes a random time, seconds on a slow machine with sanitizers and longer
+ * than a sender waits. Stamping itself is tested by tool_stamps, which names its values. */
 static pid_t spawn_cp(const char *cp, int *out, char *const *args) {
   int fds[2];
   pid_t p;
+  char *unstamped[64];
+  size_t i, n = 0;
+  int listens = 0, valued = 0;
+  for (i = 0; args[i] && strcmp(args[i], "--"); ++i) {
+    listens |= !strcmp(args[i], "-l");
+    valued |= !strcmp(args[i], "--stamp-value");
+  }
+  if (listens && !valued && strstr(cp, "reticulum-c-")) {
+    unstamped[n++] = args[0];
+    unstamped[n++] = "--stamp-value";
+    unstamped[n++] = "0";
+    for (i = 1; args[i]; ++i) {
+      CHECK(n + 1 < sizeof(unstamped) / sizeof(*unstamped));
+      unstamped[n++] = args[i];
+    }
+    unstamped[n] = NULL;
+    args = unstamped;
+  }
   CHECK(!pipe(fds));
   p = fork();
   CHECK(p >= 0);
