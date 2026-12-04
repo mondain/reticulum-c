@@ -35,19 +35,15 @@ const unsigned display_min_interval_ms = 1000u, display_pin_interval_ms = 1000u,
 #define PAGE_ROWS 9u
 #define PAGE_COLS 16u
 
-#if defined(RNC_DISPLAY_SWSPI)
-// Diagnostic: the library's own bit-banged SPI on the same pins (no SPI peripheral), to tell a
-// hardware SPI fault from a wiring or panel fault.
-static Adafruit_GC9A01A g_display(LCD_CS, LCD_DC, LCD_MOSI, LCD_SCK, LCD_RESET, LCD_MISO);
-#else
-static SPIClass g_spi(NRF_SPIM3, LCD_MISO, LCD_SCK, LCD_MOSI);
+// SPIM2, the instance the radio uses on these same pins (the radio is off here). SPIM3, as on the
+// T-Echo, gave a black screen on these port 1 pins while a bit-banged SPI on them drew.
+static SPIClass g_spi(NRF_SPIM2, LCD_MISO, LCD_SCK, LCD_MOSI);
 static Adafruit_GC9A01A g_display(&g_spi, LCD_DC, LCD_CS, LCD_RESET);
-#endif
 
 bool display_init(void) {
   pinMode(LCD_BACKLIGHT, OUTPUT);
   digitalWrite(LCD_BACKLIGHT, HIGH);
-  g_display.begin(4000000); // the T-Echo's e-paper runs on this core at 4 MHz on SPIM3
+  g_display.begin(4000000);
   g_display.setRotation(0);
 #if defined(RNC_DISPLAY_SELFTEST)
   // Bring-up check, independent of the status page: red, green, blue, 600 ms each. A blank
