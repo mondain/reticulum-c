@@ -35,8 +35,9 @@ const unsigned display_min_interval_ms = 1000u, display_pin_interval_ms = 1000u,
 #define PAGE_ROWS 9u
 #define PAGE_COLS 16u
 
-// SPIM2, the instance the radio uses on these same pins (the radio is off here). SPIM3, as on the
-// T-Echo, gave a black screen on these port 1 pins while a bit-banged SPI on them drew.
+// SPIM2, the instance the radio uses on these same pins (the radio is off here). Adafruit_SPITFT
+// starts only the board's default SPI objects itself, so g_spi.begin() is called in display_init
+// (without it the first transfer waits forever on a peripheral that was never set up).
 static SPIClass g_spi(NRF_SPIM2, LCD_MISO, LCD_SCK, LCD_MOSI);
 static Adafruit_GC9A01A g_display(&g_spi, LCD_DC, LCD_CS, LCD_RESET);
 
@@ -56,6 +57,7 @@ bool display_init(void) {
   STAGE(6);
   pinMode(LCD_BACKLIGHT, OUTPUT);
   digitalWrite(LCD_BACKLIGHT, HIGH);
+  g_spi.begin();
   g_display.begin(4000000);
   STAGE(30);
   g_display.setRotation(0);
