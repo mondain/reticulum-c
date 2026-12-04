@@ -1,6 +1,7 @@
-// The status screens of the T-Echo (e-paper), the T-Beam Supreme and the Heltec V3 (OLED); see
+// The status screens of the T-Echo (e-paper), the T-Beam Supreme and the Heltec V3 (OLED) and the
+// XIAO nRF52840 Round Display (GC9A01); see
 // docs/display-status-design.md. Only the environments that set RNC_DISPLAY_OLED,
-// RNC_DISPLAY_SSD1306 or RNC_DISPLAY_EPAPER build any of it; everywhere else these are empty stubs. RNC_DISPLAY_NULL
+// RNC_DISPLAY_SSD1306, RNC_DISPLAY_EPAPER or RNC_DISPLAY_GC9A01 build any of it; everywhere else these are empty stubs. RNC_DISPLAY_NULL
 // builds the same code with a driver that draws nothing (a compile check on any board).
 #pragma once
 #include <stddef.h>
@@ -13,6 +14,7 @@
 #include "rnc_status.h"
 
 #if defined(RNC_DISPLAY_OLED) || defined(RNC_DISPLAY_SSD1306) || defined(RNC_DISPLAY_EPAPER) || \
+    defined(RNC_DISPLAY_GC9A01) || \
     defined(RNC_DISPLAY_NULL)
 #define RNC_HAVE_DISPLAY 1
 
