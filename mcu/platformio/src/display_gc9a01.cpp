@@ -41,36 +41,12 @@ const unsigned display_min_interval_ms = 1000u, display_pin_interval_ms = 1000u,
 static SPIClass g_spi(NRF_SPIM2, LCD_MISO, LCD_SCK, LCD_MOSI);
 static Adafruit_GC9A01A g_display(&g_spi, LCD_DC, LCD_CS, LCD_RESET);
 
-#if defined(RNC_DISPLAY_SELFTEST)
-// Bring-up progress on the XIAO's RGB LED (active low; red 26, green 30, blue 6): blue = display_init
-// entered, + green = the panel's begin() returned, + red = the colour fills finished.
-static void stage(int led) {
-  pinMode(led, OUTPUT);
-  digitalWrite(led, LOW);
-}
-#define STAGE(led) stage(led)
-#else
-#define STAGE(led) ((void)0)
-#endif
-
 bool display_init(void) {
-  STAGE(6);
   pinMode(LCD_BACKLIGHT, OUTPUT);
   digitalWrite(LCD_BACKLIGHT, HIGH);
   g_spi.begin();
   g_display.begin(4000000);
-  STAGE(30);
   g_display.setRotation(0);
-#if defined(RNC_DISPLAY_SELFTEST)
-  // Bring-up check, independent of the status page: red, green, blue, 600 ms each. A blank
-  // screen here means the panel is not taking commands (SPI, power, reset).
-  static const uint16_t colours[] = {0xF800, 0x07E0, 0x001F};
-  for (unsigned i = 0; i < 3u; i++) {
-    g_display.fillScreen(colours[i]);
-    delay(600);
-  }
-#endif
-  STAGE(26);
   g_display.fillScreen(GC9A01A_BLACK);
   g_display.setTextSize(2);
   g_display.setTextColor(GC9A01A_WHITE, GC9A01A_BLACK);
