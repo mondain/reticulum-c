@@ -41,8 +41,17 @@ static Adafruit_GC9A01A g_display(&g_spi, LCD_DC, LCD_CS, LCD_RESET);
 bool display_init(void) {
   pinMode(LCD_BACKLIGHT, OUTPUT);
   digitalWrite(LCD_BACKLIGHT, HIGH);
-  g_display.begin(20000000);
+  g_display.begin(4000000); // the T-Echo's e-paper runs on this core at 4 MHz on SPIM3
   g_display.setRotation(0);
+#if defined(RNC_DISPLAY_SELFTEST)
+  // Bring-up check, independent of the status page: red, green, blue, 600 ms each. A blank
+  // screen here means the panel is not taking commands (SPI, power, reset).
+  static const uint16_t colours[] = {0xF800, 0x07E0, 0x001F};
+  for (unsigned i = 0; i < 3u; i++) {
+    g_display.fillScreen(colours[i]);
+    delay(600);
+  }
+#endif
   g_display.fillScreen(GC9A01A_BLACK);
   g_display.setTextSize(2);
   g_display.setTextColor(GC9A01A_WHITE, GC9A01A_BLACK);
