@@ -143,6 +143,25 @@ static void test_epaper_profile(void) {
   CHECK_LINE(l, 3, "BLE PIN 246810");
 }
 
+static void test_round_profile(void) {
+  rnc_status s = sample();
+  screen l;
+  unsigned n, r;
+  s.ble = RNC_BLE_ADVERTISING;
+  strcpy(s.pin, "246810");
+  n = rnc_status_layout(&s, RNC_PROFILE_ROUND, l);
+  CHECK(n <= 9); /* the rows that fit inside the circle */
+  for (r = 0; r < n; r++)
+    CHECK(strlen(l[r]) <= 16);
+  CHECK(n > 0 && !strcmp(l[n - 1], "BLE PIN 246810"));
+  CHECK_LINE(l, 0, "reticulum-c");
+  /* paired: the PIN is hidden even though the digits are still in the record */
+  s.ble = RNC_BLE_SECURE;
+  n = rnc_status_layout(&s, RNC_PROFILE_ROUND, l);
+  for (r = 0; r < n; r++)
+    CHECK(strstr(l[r], "246810") == NULL && strstr(l[r], "PIN") == NULL);
+}
+
 static void test_extremes(void) {
   rnc_status s = sample();
   screen l;
@@ -275,6 +294,7 @@ int main(void) {
   test_pin_row();
   test_no_signal_and_off();
   test_epaper_profile();
+  test_round_profile();
   test_extremes();
   test_phases();
   test_refresh_policy();

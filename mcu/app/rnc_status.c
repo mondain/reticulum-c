@@ -4,6 +4,7 @@
 
 const rnc_status_profile rnc_profile_oled = {21u, 8u};
 const rnc_status_profile rnc_profile_epaper = {16u, 12u};
+const rnc_status_profile rnc_profile_round = {16u, 9u};
 
 int rnc_status_pin_visible(rnc_ble_state_t ble, int pin_set) {
   return pin_set && (ble == RNC_BLE_ADVERTISING || ble == RNC_BLE_CONNECTED);
