@@ -40,7 +40,10 @@ CI compile-checks it, but it is not in the release archives. It has been run onc
 XIAO on the display alone: the display uses D1 and D3, which are the Wio-SX1262's DIO1 and BUSY pins, so
 the two cannot be stacked without rewiring. Keep the firmware in serial mode with `lora.mode` off (the
 default); the RNode, leaf and gateway modes set D1 to D5 as radio pins and collide with the display. The
-display's power switch must be ON, or the screen and backlight stay dark. The two DIP switches on the display (ON/KE, 1 and 2) only decide whether the XIAO's A0 and D6 go to the battery sense and the backlight; the screen worked with both on the numbered side, where the backlight is simply always lit.
+display's power switch must be ON, or the screen and backlight stay dark. A board that earlier ran the Wio-SX1262 firmware in RNode, leaf or gateway mode keeps those settings across a flash, and
+the radio code would then drive D1 to D5 as radio pins on the display's lines (a garbled or dead screen). Before fitting
+the display, send `rnc-config` on Serial within 2 seconds after a reset and run `set mode serial`, `set lora.mode off`,
+`save`, `reboot`. The two DIP switches on the display (ON/KE, 1 and 2) only decide whether the XIAO's A0 and D6 go to the battery sense and the backlight; the screen worked with both on the numbered side, where the backlight is simply always lit.
 
 The LilyGo T-Deck is not an environment: PlatformIO 6.12 has no board definition for
 it. Use lilygo_t3_s3 as the template (the T-Deck is an ESP32-S3 with native USB).
