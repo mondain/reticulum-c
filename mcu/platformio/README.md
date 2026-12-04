@@ -36,11 +36,11 @@ and observed the T-Echo at three hops. This is not a range or sustained-load tes
 
 seeed_xiao_nrf52840_round shows the status page on the Seeed Round Display for XIAO (GC9A01, 240 x 240)
 in 16 columns by 9 rows, which keeps the text inside the circle (src/display_gc9a01.cpp). It builds, and
-CI compile-checks it, but it is not in the release archives and has not yet been run on hardware. Fit the
+CI compile-checks it, but it is not in the release archives. It has been run once on hardware (2026-12-04, see the Bench record in ../README.md): the page was readable and nothing was cut off. Fit the
 XIAO on the display alone: the display uses D1 and D3, which are the Wio-SX1262's DIO1 and BUSY pins, so
 the two cannot be stacked without rewiring. Keep the firmware in serial mode with `lora.mode` off (the
 default); the RNode, leaf and gateway modes set D1 to D5 as radio pins and collide with the display. The
-display's power switch must be ON, or the screen and backlight stay dark.
+display's power switch must be ON, or the screen and backlight stay dark. The two DIP switches on the display (ON/KE, 1 and 2) only decide whether the XIAO's A0 and D6 go to the battery sense and the backlight; the screen worked with both on the numbered side, where the backlight is simply always lit.
 
 The LilyGo T-Deck is not an environment: PlatformIO 6.12 has no board definition for
 it. Use lilygo_t3_s3 as the template (the T-Deck is an ESP32-S3 with native USB).
