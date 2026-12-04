@@ -31,7 +31,16 @@ and observed the T-Echo at three hops. This is not a range or sustained-load tes
 | wiscore_rak4631 | RAKwireless WisCore RAK4631 | nRF52840 | native USB (CDC) |
 | heltec_t114 | Heltec Mesh Node T114 | nRF52840 | native USB (CDC) |
 | seeed_xiao_nrf52840_wio | Seeed XIAO nRF52840 with Wio-SX1262 | nRF52840 | native USB (CDC) |
+| seeed_xiao_nrf52840_round | Seeed XIAO nRF52840 on the Round Display for XIAO (no radio) | nRF52840 | native USB (CDC) |
 | lilygo_t_echo | LilyGo T-Echo | nRF52840 | native USB (CDC) |
+
+seeed_xiao_nrf52840_round shows the status page on the Seeed Round Display for XIAO (GC9A01, 240 x 240)
+in 16 columns by 9 rows, which keeps the text inside the circle (src/display_gc9a01.cpp). It builds, and
+CI compile-checks it, but it is not in the release archives and has not yet been run on hardware. Fit the
+XIAO on the display alone: the display uses D1 and D3, which are the Wio-SX1262's DIO1 and BUSY pins, so
+the two cannot be stacked without rewiring. Keep the firmware in serial mode with `lora.mode` off (the
+default); the RNode, leaf and gateway modes set D1 to D5 as radio pins and collide with the display. The
+display's power switch must be ON, or the screen and backlight stay dark.
 
 The LilyGo T-Deck is not an environment: PlatformIO 6.12 has no board definition for
 it. Use lilygo_t3_s3 as the template (the T-Deck is an ESP32-S3 with native USB).
