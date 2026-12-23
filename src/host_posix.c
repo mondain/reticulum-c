@@ -29,6 +29,7 @@
 #include <string.h>
 #include <strings.h>
 #include <stddef.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -1877,12 +1878,19 @@ static void egress_control(rnc_host *h) {
   }
 }
 /* Radio off, then "the host leaves", as the reference does when it exits. A radio left on keeps receiving, and applies
- * the next host's settings one by one, too slowly for the reference's check. Best effort: the port closes next. */
+ * the next host's settings one by one, too slowly for the reference's check. Best effort: the port closes next, which on
+ * macOS drops what a non-blocking serial port has not sent yet, so that gets up to 100 ms to go out. */
 static void leave_rnode(host_interface *f) {
   static const uint8_t leave[] = {0xc0, 0x06, 0x00, 0xc0, 0xc0, 0x0a, 0xff, 0xc0};
-  if (f->status.kind == RNC_HOST_RNODE && f->fd >= 0 && f->rnode_detected &&
-      write(f->fd, leave, sizeof(leave)) != (ssize_t)sizeof(leave))
+  int waited, unsent = 0;
+  if (f->status.kind != RNC_HOST_RNODE || f->fd < 0 || !f->rnode_detected)
+    return;
+  if (write(f->fd, leave, sizeof(leave)) != (ssize_t)sizeof(leave)) {
     rnc_logf(RNC_LOG_DEBUG, "host", "interface %s: the radio could not be turned off", f->status.name);
+    return;
+  }
+  for (waited = 0; waited < 100 && isatty(f->fd) && !ioctl(f->fd, TIOCOUTQ, &unsent) && unsent > 0; waited += 5)
+    (void)poll(NULL, 0, 5);
 }
 rnc_result rnc_host_remove(rnc_host *h, uint32_t id) {
   host_interface *f;

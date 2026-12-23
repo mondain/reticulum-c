@@ -1231,12 +1231,17 @@ static void rnode_signal_run(unsigned sf, uint8_t rssi_byte, uint8_t snr_byte,
   /* going away turns the radio off and says so, as the reference does: a radio left on keeps receiving, and answers
    * the next host's configuration too late for the reference */
   detect_drain(&tap);
-  rnc_host_free(host);
   {
+    /* a second descriptor on the terminal: macOS drops unread output when the last one closes */
+    int keep = open(ptsname(tap.master), O_RDWR | O_NOCTTY | O_NONBLOCK);
     static const uint8_t leave[] = {0xc0, 0x06, 0x00, 0xc0, 0xc0, 0x0a, 0xff, 0xc0};
     uint8_t last[64];
-    ssize_t got = read(tap.master, last, sizeof(last));
+    ssize_t got;
+    CHECK(keep >= 0);
+    rnc_host_free(host);
+    got = read(tap.master, last, sizeof(last));
     CHECK(got == (ssize_t)sizeof(leave) && !memcmp(last, leave, sizeof(leave)));
+    close(keep);
   }
   rnc_node_free(node);
   close(tap.master);
