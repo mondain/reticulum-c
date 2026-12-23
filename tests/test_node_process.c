@@ -39,10 +39,24 @@
       exit(1);                                                                 \
     }                                                                          \
   } while (0)
-static void config_file(const char *path, const char *text) {
+static void plain_config_file(const char *path, const char *text) {
   FILE *f = fopen(path, "w");
   CHECK(f);
   CHECK(fputs(text, f) >= 0 && !fclose(f));
+}
+/* Most tests play peers that do not stamp, which the daemon refuses by default: a text that does not say whether to
+ * enforce stamps gets a No. For the default itself there is plain_config_file. */
+static void config_file(const char *path, const char *text) {
+  char full[8192];
+  const char *stamps = strstr(text, "[stamps]\n");
+  const int at = stamps ? (int)(stamps - text) + 9 : (int)strlen(text);
+  if (strstr(text, "enforce_stamps")) {
+    plain_config_file(path, text);
+    return;
+  }
+  CHECK(snprintf(full, sizeof(full), "%.*s%senforce_stamps = No\n%s", at, text, stamps ? "" : "\n[stamps]\n",
+                 text + at) < (int)sizeof(full));
+  plain_config_file(path, full);
 }
 /* Waits for a child that is expected to end. One that has not ended after 60 s is named, with what it was doing,
  * and killed, so a hang says which process hung instead of only running into the test's timeout. A reference
@@ -368,9 +382,11 @@ static int set_oracle_path(const char *reference, const char *stamps) {
   return setenv("RNC_ORACLE_STAMPS", stamps, 1) || setenv("PYTHONPATH", path, 1);
 }
 static int set_announcer_path(const char *reference) { return set_oracle_path(reference, "cheap"); }
-/* For the callers that pass a path on: more than the checkout alone means set_announcer_path's. */
+/* For the callers that pass a path on: more than the checkout alone means set_announcer_path's. A test that wants the
+ * reference as it is sets given_stamps to "default". */
+static const char *given_stamps;
 static int set_given_path(const char *pythonpath) {
-  return set_oracle_path(pythonpath, strchr(pythonpath, ':') ? "cheap" : "full");
+  return set_oracle_path(pythonpath, given_stamps ? given_stamps : strchr(pythonpath, ':') ? "cheap" : "full");
 }
 static int tcp_connect(unsigned port) {
   struct sockaddr_in addr;
@@ -5302,7 +5318,7 @@ static int enforcing_reference_path(const char *exe, const char *python, const c
 static int cheap_request_stamp(void *context, const uint8_t material[32], uint8_t stamp[14]) {
   return rnc_netstamp_find(material, 32, 8.0, mgmt_rng, context, 0, stamp, NULL) == RNC_OK;
 }
-static int link_opens(unsigned port, const uint8_t destination[16], int stamped, unsigned seconds) {
+static int link_opens(unsigned port, const uint8_t destination[16], int stamped, int known, unsigned seconds) {
   mgmt_client c = {0};
   rnc_host_config tcp = {0};
   rnc_stamp_policy policy;
@@ -5315,7 +5331,7 @@ static int link_opens(unsigned port, const uint8_t destination[16], int stamped,
   c.node = rnc_node_new(&c.id, 0, mgmt_rng, &c.seed);
   c.host = c.node ? rnc_host_new(c.node) : NULL;
   CHECK(c.host && rnc_node_stamp_policy(c.node, &policy) == RNC_OK);
-  policy.destination_cost = 8.0; /* so that the announced link cost is recorded */
+  policy.destination_cost = known ? 8.0 : 23.5; /* the announce is stamped at 8: is its link cost recorded? */
   CHECK(rnc_node_set_stamp_policy(c.node, &policy) == RNC_OK);
   CHECK(rnc_node_set_stamp_provider(c.node, cheap_request_stamp, &c.seed) == RNC_OK);
   tcp.kind = RNC_HOST_TCP_CONNECT;
@@ -5331,7 +5347,10 @@ static int link_opens(unsigned port, const uint8_t destination[16], int stamped,
       (void)rnc_node_request_path(c.node, destination, now);
     if (!c.link && rnc_node_lookup(c.node, destination, now, &route) == RNC_OK) {
       double cost = 0;
-      CHECK(rnc_node_recall_link_cost(c.node, destination, &cost) == RNC_OK && cost == 12.5);
+      if (known)
+        CHECK(rnc_node_recall_link_cost(c.node, destination, &cost) == RNC_OK && cost == 12.5);
+      else
+        CHECK(rnc_node_recall_link_cost(c.node, destination, &cost) == RNC_STATE);
       c.link = rnc_link_new(mgmt_rng, &c.seed);
       CHECK(c.link && (!stamped || rnc_node_stamp_link(c.node, c.link, destination) == RNC_OK));
       CHECK(rnc_link_open(c.link, &route.announce, now) == RNC_OK);
@@ -5381,14 +5400,97 @@ static void links_enforcing_reference(const char *reference, const char *python)
     CHECK(sscanf(line + 5 + 2 * k, "%2x", &byte) == 1);
     destination[k] = (uint8_t)byte;
   }
-  CHECK(link_opens(port, destination, 1, 15));
-  CHECK(!link_opens(port, destination, 0, 5));
+  CHECK(link_opens(port, destination, 1, 1, 15));
+  CHECK(link_opens(port, destination, 1, 0, 15)); /* the host's default stamps without knowing a cost */
+  CHECK(!link_opens(port, destination, 0, 1, 5));
   kill(peer.pid, SIGKILL);
   CHECK(reap(peer.pid, NULL) == peer.pid);
   close(peer.in);
   close(peer.out);
   remove_tree(dir);
   puts("links to an enforcing reference destination passed");
+}
+/* Nobody has a word about stamps in the configuration: our daemon, a reference transport node and a reference peer.
+ * The daemon's destination is stamped at its own 25.0, passes the node, and the peer opens a link to it. The other
+ * way round is left out: a search for 25.0 takes the reference minutes. */
+static void defaults_reference(const char *exe, const char *reference, const char *python) {
+  static const char *peer_script =
+      "import RNS, sys, time\n"
+      "r = RNS.Reticulum(configdir=sys.argv[1], loglevel=0)\n"
+      "T = RNS.Transport\n"
+      "print('ENFORCING', int(T.STAMPS_ENFORCED), int(T.LR_STAMPS_ENFORCED), flush=True)\n"
+      "h = bytes.fromhex(sys.argv[2])\n"
+      "end = time.time() + 200\n"
+      "while not T.has_path(h) and time.time() < end:\n"
+      "    T.request_path(h)\n"
+      "    w = time.time()\n"
+      "    while not T.has_path(h) and time.time() - w < 10: time.sleep(0.1)\n"
+      "print('PATH', T.hops_to(h), flush=True)\n"
+      "d = RNS.Destination(RNS.Identity.recall(h), RNS.Destination.OUT, RNS.Destination.SINGLE,\n"
+      "                    'rnstransport', 'remote', 'management')\n"
+      "l = RNS.Link(d)\n"
+      "end = time.time() + 40\n"
+      "while l.status != RNS.Link.ACTIVE and time.time() < end: time.sleep(0.1)\n"
+      "print('LINK', int(l.status == RNS.Link.ACTIVE), flush=True)\n"
+      "sys.stdin.read()\n";
+  char dir[] = "/tmp/rnc-defaults-XXXXXX", cfg[300], key[300], admin[300], rdir[300], pdir[300], path[320], text[1024],
+       id[33], hex[33], line[512];
+  uint8_t private_key[64], destination[16], name_hash[10];
+  rnc_identity me;
+  const unsigned port = unused_port();
+  unsigned k;
+  int fd;
+  pid_t daemon;
+  live_proc node, peer;
+  CHECK(mkdtemp(dir));
+  CHECK(snprintf(cfg, sizeof(cfg), "%s/config", dir) > 0 && snprintf(key, sizeof(key), "%s/identity", dir) > 0);
+  CHECK(snprintf(admin, sizeof(admin), "%s/admin", dir) > 0);
+  CHECK(snprintf(rdir, sizeof(rdir), "%s/node", dir) > 0 && !mkdir(rdir, 0700));
+  CHECK(snprintf(pdir, sizeof(pdir), "%s/peer", dir) > 0 && !mkdir(pdir, 0700));
+  given_stamps = "default";
+  CHECK(snprintf(path, sizeof(path), "%s/config", rdir) > 0);
+  CHECK(snprintf(text, sizeof(text),
+                 "[reticulum]\nenable_transport = Yes\nshare_instance = No\n[interfaces]\n[[Server]]\n"
+                 "type = TCPServerInterface\nenabled = Yes\nmode = gateway\nlisten_ip = 127.0.0.1\nlisten_port = %u\n", port) > 0);
+  plain_config_file(path, text);
+  live_spawn(&node, python, reference, live_transport, rdir);
+  CHECK(live_expect(&node, "READY", 20000, line, sizeof(line)));
+  CHECK(snprintf(text, sizeof(text),
+                 "[reticulum]\nenable_transport = No\nshare_instance = No\nenable_remote_management = Yes\n"
+                 "[interfaces]\n[[Up]]\ntype = TCPClientInterface\ntarget_host = 127.0.0.1\ntarget_port = %u\n",
+                 port) > 0);
+  plain_config_file(cfg, text);
+  daemon = start(exe, cfg, key, admin, &fd);
+  ready_line(fd, id);
+  {
+    FILE *f = fopen(key, "rb");
+    CHECK(f && fread(private_key, 1, sizeof(private_key), f) == sizeof(private_key) && !fclose(f));
+  }
+  CHECK(rnc_identity_from_private(&me, private_key) == RNC_OK &&
+        rnc_destination_hash("rnstransport.remote.management", &me, name_hash, destination) == RNC_OK);
+  for (k = 0; k < 16; ++k)
+    CHECK(snprintf(hex + 2 * k, 3, "%02x", destination[k]) == 2);
+  CHECK(snprintf(path, sizeof(path), "%s/config", pdir) > 0);
+  CHECK(snprintf(text, sizeof(text),
+                 "[reticulum]\nenable_transport = No\nshare_instance = No\n[interfaces]\n[[Up]]\n"
+                 "type = TCPClientInterface\nenabled = Yes\ntarget_host = 127.0.0.1\ntarget_port = %u\n", port) > 0);
+  plain_config_file(path, text);
+  {
+    char *argv[] = {(char *)python, "-c", (char *)peer_script, pdir, hex, NULL};
+    live_spawn_argv(&peer, reference, argv);
+  }
+  CHECK(live_expect(&peer, "ENFORCING 1 1", 20000, line, sizeof(line)));
+  CHECK(live_expect(&peer, "PATH 2", 220000, line, sizeof(line)));
+  CHECK(live_expect(&peer, "LINK 1", 60000, line, sizeof(line)));
+  kill(peer.pid, SIGKILL);
+  CHECK(reap(peer.pid, NULL) == peer.pid);
+  close(peer.in);
+  close(peer.out);
+  live_end(&node);
+  stop(daemon, fd);
+  given_stamps = NULL;
+  remove_tree(dir);
+  puts("default stamp settings on both sides passed");
 }
 static void stamps_reference(const char *exe, const char *reference, const char *python) {
   char base[] = "/tmp/rnc-stamps-XXXXXX";
@@ -6622,7 +6724,8 @@ static void examples_test(const char *exe, const char *announce, const char *req
   write_identity(id_b, 50, hash);
   write_identity(id_s, 95, hash);
   CHECK(snprintf(text, sizeof(text),
-                 "[reticulum]\nenable_transport = Yes\nshare_instance = No\n[interfaces]\n[[TCP]]\n"
+                 "[reticulum]\nenable_transport = Yes\nshare_instance = No\n[stamps]\nenforce_stamps = Yes\ndestination_cost = 8\npr_cost = 8\n"
+                 "[interfaces]\n[[TCP]]\n"
                  "type = TCPServerInterface\nlisten_ip = 127.0.0.1\nlisten_port = %u\n",
                  port) > 0);
   config_file(cfg, text);
@@ -6715,7 +6818,9 @@ static void x_limits(const char *exe, const char *x) {
         snprintf(connect, sizeof(connect), "127.0.0.1:%u", port) > 0);
   write_identity(idb, 21, hash_b);
   write_identity(idc, 77, hash_c);
-  transport_config(cfg, port);
+  /* spawn_cp starts listeners without stamps, so not transport_config */
+  write_config(cfg, "[reticulum]\nenable_transport = Yes\nshare_instance = No\n[interfaces]\n[[TCP]]\n"
+               "type = TCPServerInterface\nlisten_ip = 127.0.0.1\nlisten_port = %u\n", port);
   daemon = start(exe, cfg, key, admin, &dfd);
   ready_line(dfd, node_id);
   {
@@ -7797,6 +7902,135 @@ static int path_appears(const char *admin, const char *hex) {
   }
   return 0;
 }
+static unsigned count_in(const char *text, const char *needle) {
+  unsigned n = 0;
+  while ((text = strstr(text, needle)) != NULL) {
+    ++n;
+    text += strlen(needle);
+  }
+  return n;
+}
+static void read_text(const char *path, char *text, size_t size) {
+  FILE *f = fopen(path, "r");
+  size_t n = f ? fread(text, 1, size - 1, f) : 0;
+  text[n] = 0;
+  if (f)
+    fclose(f);
+}
+/* An announce whose stamp has a value of 24.0, which takes millions of tries to find: a fixed identity's, and the
+ * stamp covers neither time nor random part, so it stays good. */
+static void feed_stamped_announce(int fd, char hex[33]) {
+  static const uint8_t found[RNC_NETSTAMP_SIZE] = {9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 0x40, 0xfd, 0x56};
+  uint8_t key[64], ext[RNC_NETSTAMP_EXT_SIZE], raw[RNC_MAX_MTU], framed[RNC_HOST_FRAME_MAX];
+  unsigned entropy = 9, k;
+  rnc_identity who;
+  rnc_packet a;
+  size_t raw_size, framed_size;
+  memset(key, 0x42, sizeof(key));
+  CHECK(rnc_netstamp_ext_build(found, 12.5, ext) == RNC_OK && rnc_identity_from_private(&who, key) == RNC_OK);
+  CHECK(rnc_announce_create(&who, "enforce.stamped", ext, sizeof(ext), (uint64_t)time(NULL), rng, &entropy, &a) ==
+        RNC_OK);
+  CHECK(rnc_packet_encode(&a, raw, sizeof(raw), &raw_size) == RNC_OK &&
+        rnc_host_frame_encode(RNC_HOST_HDLC, 0, raw, raw_size, framed, sizeof(framed), &framed_size) == RNC_OK);
+  CHECK(write(fd, framed, framed_size) == (ssize_t)framed_size);
+  for (k = 0; k < 16; ++k)
+    CHECK(snprintf(hex + 2 * k, 3, "%02x", a.destination[k]) == 2);
+}
+/* Two requests for a path, without stamps, as RNS before 1.6 sends them. */
+static void feed_path_request(int fd) {
+  uint8_t dest[16] = {7}, tag[16], raw[RNC_MAX_MTU], framed[RNC_HOST_FRAME_MAX];
+  size_t raw_size, framed_size;
+  rnc_packet p;
+  unsigned k;
+  for (k = 0; k < 2; ++k) {
+    memset(tag, (int)k + 1, sizeof(tag));
+    CHECK(rnc_path_request_create(dest, NULL, tag, sizeof(tag), &p) == RNC_OK);
+    CHECK(rnc_packet_encode(&p, raw, sizeof(raw), &raw_size) == RNC_OK &&
+          rnc_host_frame_encode(RNC_HOST_HDLC, 0, raw, raw_size, framed, sizeof(framed), &framed_size) == RNC_OK);
+    CHECK(write(fd, framed, framed_size) == (ssize_t)framed_size);
+  }
+}
+/* Without a [stamps] section the daemon takes only stamped announces, and says once per interface what it drops and
+ * which option changes that; enforce_stamps = No takes all. */
+static void enforce_default(const char *exe) {
+  char dir[] = "/tmp/rnc-enforce-XXXXXX", cfg[300], key[300], admin[300], logfile[300], text[1600], log[16384], id[33],
+       hex[33];
+  int off;
+  CHECK(mkdtemp(dir));
+  CHECK(snprintf(cfg, sizeof(cfg), "%s/config", dir) > 0 && snprintf(key, sizeof(key), "%s/identity", dir) > 0);
+  CHECK(snprintf(admin, sizeof(admin), "%s/admin", dir) > 0 && snprintf(logfile, sizeof(logfile), "%s/log", dir) > 0);
+  for (off = 0; off < 2; ++off) {
+    const unsigned port = unused_port();
+    int fd, a;
+    pid_t p;
+    (void)unlink(logfile);
+    CHECK(snprintf(text, sizeof(text),
+                   "[reticulum]\nenable_transport = No\nshare_instance = No\n%s"
+                   "[logging]\nlogdestination = file\nlogfile = %s\n"
+                   "[interfaces]\n[[T]]\ntype = TCPServerInterface\nlisten_ip = 127.0.0.1\nlisten_port = %u\n",
+                   off ? "[stamps]\nenforce_stamps = No\n" : "", logfile, port) > 0);
+    plain_config_file(cfg, text);
+    p = start(exe, cfg, key, admin, &fd);
+    ready_line(fd, id);
+    a = connect_from("127.0.0.1", port);
+    live_sleep(200);
+    feed_announce(a, "enforce.plain", 0, 41, hex);
+    CHECK(path_appears(admin, hex) == off);
+    feed_announce(a, "enforce.plain", 0, 42, hex);
+    CHECK(path_appears(admin, hex) == off);
+    if (!off) { /* a third accepted announce at once would meet the burst limit of a new interface */
+      feed_stamped_announce(a, hex);
+      CHECK(path_appears(admin, hex));
+    }
+    feed_path_request(a);
+    live_sleep(300);
+    read_text(logfile, log, sizeof(log));
+    CHECK(count_in(log, "dropped the announce of") == (off ? 0u : 1u));
+    CHECK(count_in(log, "dropped a path request for") == (off ? 0u : 1u));
+    CHECK(count_in(log, "enforce_stamps") == (off ? 0u : 2u));
+    close(a);
+    stop(p, fd);
+  }
+  remove_tree(dir);
+  puts("node default enforcement tests passed");
+}
+static void hash_after(const char *line, const char *prefix, char hash[33]);
+/* `ctl id --announce` against a daemon that enforces by default: stamped, and with the saved stamp the next time. */
+static void enforce_announce_tool(const char *exe, const char *ctl) {
+  char dir[] = "/tmp/rnc-enforce-id-XXXXXX", cfg[300], key[300], admin[300], text[1024], id[33], idfile[300],
+       saved[320], out[4096], port_arg[16], hex[33], unstamped[33], heard[4096];
+  const unsigned data = unused_port(), control = unused_port();
+  struct stat st;
+  pid_t p;
+  int fd;
+  CHECK(mkdtemp(dir));
+  CHECK(snprintf(cfg, sizeof(cfg), "%s/config", dir) > 0 && snprintf(key, sizeof(key), "%s/identity", dir) > 0);
+  CHECK(snprintf(admin, sizeof(admin), "%s/admin", dir) > 0 && snprintf(idfile, sizeof(idfile), "%s/id", dir) > 0);
+  CHECK(snprintf(saved, sizeof(saved), "%s.stamps", idfile) > 0 && snprintf(port_arg, sizeof(port_arg), "%u", data) > 0);
+  CHECK(snprintf(text, sizeof(text),
+                 "[reticulum]\nenable_transport = No\nshare_instance = Yes\nshared_instance_type = tcp\n"
+                 "shared_instance_port = %u\ninstance_control_port = %u\n[stamps]\ndestination_cost = 8\n",
+                 data, control) > 0);
+  plain_config_file(cfg, text);
+  write_identity(idfile, 61, hex);
+  p = start(exe, cfg, key, admin, &fd);
+  ready_line(fd, id);
+  CHECK(ctl_run(ctl, out, sizeof(out), "id", "-i", idfile, "-a", "enforce.none", "--stamp-value", "0", "--data-port",
+                port_arg, NULL) == 0);
+  hash_after(out, "destination <", unstamped);
+  CHECK(stat(saved, &st)); /* nothing was searched */
+  CHECK(ctl_run(ctl, out, sizeof(out), "id", "-i", idfile, "-a", "enforce.tool", "--stamp-value", "10", "--data-port",
+                port_arg, NULL) == 0);
+  hash_after(out, "destination <", hex);
+  CHECK(!stat(saved, &st) && (st.st_mode & 077) == 0);
+  /* the paths went with the tool's connection, but the daemon names each announce that it takes */
+  memset(heard, 0, sizeof(heard));
+  read_until(fd, hex, heard, sizeof(heard), 5);
+  CHECK(!strstr(heard, unstamped));
+  stop(p, fd);
+  remove_tree(dir);
+  puts("stamped identity announce tests passed");
+}
 /* [filter], per interface hop_limiter, BackboneInterface's client_limit and the blocked_ips file. */
 static void filters(const char *exe) {
   char dir[] = "/tmp/rnc-filters-XXXXXX", cfg[300], key[300], admin[300], blocked[300], text[1600], id[33], hex[33];
@@ -8230,7 +8464,8 @@ static void chat_examples(const char *exe, const char *broadcast, const char *gr
         snprintf(admin, sizeof(admin), "%s/admin", dir) > 0 && snprintf(store, sizeof(store), "%s/ratchets", dir) > 0);
   CHECK(snprintf(connect, sizeof(connect), "127.0.0.1:%u", port) > 0);
   CHECK(snprintf(text, sizeof(text),
-                 "[reticulum]\nenable_transport = Yes\nshare_instance = No\n[interfaces]\n[[TCP]]\n"
+                 "[reticulum]\nenable_transport = Yes\nshare_instance = No\n[stamps]\nenforce_stamps = Yes\ndestination_cost = 8\npr_cost = 8\n"
+                 "[interfaces]\n[[TCP]]\n"
                  "type = TCPServerInterface\nlisten_ip = 127.0.0.1\nlisten_port = %u\n", port) > 0);
   config_file(cfg, text);
   daemon = start(exe, cfg, key, admin, &dfd);
@@ -8384,10 +8619,12 @@ static void example_says(live_proc *p, const char *text) {
     CHECK(0);
   }
 }
+/* A transport node that requires stamps, cheap ones: the examples stamp what they send. */
 static void transport_config(const char *cfg, unsigned port) {
   char text[512];
   CHECK(snprintf(text, sizeof(text),
-                 "[reticulum]\nenable_transport = Yes\nshare_instance = No\n[interfaces]\n[[TCP]]\n"
+                 "[reticulum]\nenable_transport = Yes\nshare_instance = No\n[stamps]\nenforce_stamps = Yes\ndestination_cost = 8\npr_cost = 8\n"
+               "[interfaces]\n[[TCP]]\n"
                  "type = TCPServerInterface\nenabled = Yes\nlisten_ip = 127.0.0.1\nlisten_port = %u\n", port) > 0);
   config_file(cfg, text);
 }
@@ -8916,6 +9153,10 @@ int main(int argc, char **argv) {
     ctl_rnsd(argv[3], argv[4], argv[5]);
   else if (!strcmp(argv[2], "backbone_device") && argc == 3)
     backbone_device(argv[1]);
+  else if (!strcmp(argv[2], "enforce_announce_tool") && argc == 4)
+    enforce_announce_tool(argv[1], argv[3]);
+  else if (!strcmp(argv[2], "enforce_default"))
+    enforce_default(argv[1]);
   else if (!strcmp(argv[2], "filters"))
     filters(argv[1]);
   else if (!strcmp(argv[2], "i2p_status") && argc == 5)
@@ -8960,6 +9201,8 @@ int main(int argc, char **argv) {
     blackhole(argv[1]);
   else if (!strcmp(argv[2], "shared"))
     shared(argv[1], NULL, NULL);
+  else if (!strcmp(argv[2], "defaults_ref") && argc == 5)
+    defaults_reference(argv[1], argv[3], argv[4]);
   else if (!strcmp(argv[2], "links_enforcing_ref") && argc == 5)
     links_enforcing_reference(argv[3], argv[4]);
   else if (!strcmp(argv[2], "stamps_ref") && argc == 5)

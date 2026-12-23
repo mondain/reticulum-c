@@ -35,6 +35,8 @@ cat > "$D/node/config" <<CFG
 [reticulum]
 enable_transport = Yes
 share_instance = No
+[stamps]
+enforce_stamps = No
 [interfaces]
 [[TCP]]
 type = TCPServerInterface

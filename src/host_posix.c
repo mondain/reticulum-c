@@ -1742,7 +1742,7 @@ rnc_host *rnc_host_new(rnc_node *node) {
   if (h) {
     h->node = node;
     h->next_id = 0x80000000u;
-    (void)rnc_host_set_link_stamping(h, 0, 0, 0); /* RNS 1.6 stamps link requests by default */
+    (void)rnc_host_set_link_stamping(h, 0, 0, 1); /* RNS 1.6.2 stamps every link request by default */
   }
   return h;
 }

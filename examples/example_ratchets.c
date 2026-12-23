@@ -80,6 +80,7 @@ static int run_server(rnc_node *node, rnc_host *host, const rnc_identity *id, co
   print_hash(destination);
   puts(" running (Ctrl-C to quit)");
   fflush(stdout);
+  example_stamp_destination(node);
   while (!example_stopping) {
     rnc_host_status status;
     uint64_t now = example_now_ms();

@@ -55,6 +55,7 @@ config() {
 # start NAME: this port's node in NAME's namespace (the hub in this one)
 start() {
   config "$1"
+  printf '[stamps]\nenforce_stamps = No\n' >>"$base/$1/config" # the announces here carry no stamp
   if [ "$1" = hub ]; then
     "$node" --config "$base/hub" --admin "$base/hub/admin" -v >"$base/hub/log" 2>&1 &
     pids="$pids $!"

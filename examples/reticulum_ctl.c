@@ -23,7 +23,7 @@
 #include "msgpack_tree.h"
 #include "rnid_b256.h"
 #include "rsg_meta.h"
-#include "tool_stamp_value.h"
+#include "tool_stamps.h"
 #include <reticulum_c/rnc.h>
 #include <reticulum_c/rnc_host.h>
 #include <reticulum_c/rnc_ipc.h>
@@ -1486,6 +1486,34 @@ static int send_packet(const target *t, const rnc_packet *packet, unsigned stay_
   }
   close(fd);
   return ok;
+}
+/* The announce of a destination of `id`. A node of its own makes it, with a stamp unless --stamp-value is 0: searched
+ * on every core, seconds at the default of 25, and kept in <identity file>.stamps for the next time. */
+static int stamped_announce(const rnc_identity *id, const char *aspects, const char *identity_path, rnc_packet *packet) {
+  rnc_node *node = rnc_node_new(id, 0, random_bytes, NULL);
+  const struct timespec pause = {0, 10000000};
+  rnc_node_event event;
+  uint8_t destination[16];
+  int made = 0;
+  if (node && rnc_node_add_interface(node, 1, 1000000000) == RNC_OK &&
+      rnc_node_add_destination(node, id, aspects, NULL, 0, destination) == RNC_OK) {
+    tool_stamps_listen(node, identity_path, stamp_value);
+    while (!tool_stamps_ready()) {
+      tool_stamps_step();
+      nanosleep(&pause, NULL);
+    }
+    tool_stamps_step();
+    tool_stamps_stop();
+    if (rnc_node_announce(node, destination, (uint64_t)time(NULL), 1) == RNC_OK &&
+        rnc_node_tick(node, (uint64_t)time(NULL), 1) == RNC_OK)
+      while (!made && rnc_node_poll(node, &event) == RNC_OK)
+        if (event.type == RNC_NODE_SEND) {
+          *packet = event.packet;
+          made = 1;
+        }
+  }
+  rnc_node_free(node);
+  return made;
 }
 static int path_request_packet(const uint8_t hash[16], rnc_packet *packet) {
 
@@ -3177,6 +3205,9 @@ static int cmd_id(int argc, char **argv) {
       announce = "rnid.id"; /* the aspects may follow; without them the reference announces rnid.id */
       if (i + 1 < argc && argv[i + 1][0] != '-')
         announce = argv[++i];
+    } else if (!strcmp(a, "--stamp-value")) { /* of the announce; 0: unstamped */
+      if (++i >= argc || !tool_stamp_parse(argv[i], &stamp_value))
+        return RC_INVALID_ARGS;
     } else if (!strcmp(a, "--data-port")) {
       if (++i >= argc || !number(argv[i], 65535, &data_port_arg) || !data_port_arg)
         return RC_INVALID_ARGS;
@@ -3360,7 +3391,8 @@ static int cmd_id(int argc, char **argv) {
       hex_encode(id.hash, 16, hex);
       printf("Announcing %s destination <%s> for identity <%s>\n", announce, dest_hex, hex);
       data_target(config_arg, data_port_arg, &t);
-      if (rnc_announce_create(&id, announce, NULL, 0, (uint64_t)time(NULL), random_bytes, NULL, &packet) != RNC_OK ||
+      fflush(stdout);
+      if (!stamped_announce(&id, announce, identity_path, &packet) ||
           !send_packet(&t, &packet, ANNOUNCE_STAY_MS)) {
         puts("An error ocurred while attempting to send the announce: could not reach the shared instance");
         rc = RC_UNKNOWN_ERROR;
@@ -3448,6 +3480,7 @@ static void usage(void) {
         "       reticulum-c-ctl path [-t] [-m HOPS] [-j] [HASH] [-b] [-B HASH [--duration HOURS] [--reason TEXT]] [-U HASH] [--stamp-value N] [connection options]\n"
         "       reticulum-c-ctl id (-g FILE | -i FILE [-p] [-P] [-x] [-X] [-H ASPECTS]\n"
         "                          [-s FILE --raw] [-V SIG -r FILE --raw] [-e FILE] [-d FILE] [-w OUT] [-f])\n"
+        "       reticulum-c-ctl id -i FILE -a [ASPECTS] [--stamp-value N] [connection options]\n"
         "       reticulum-c-ctl id -i HASH [-R [-t SECONDS]] [-N] [--rpc-key HEX] [--port N] ...\n"
         "                          (a destination or identity hash in place of FILE)\n",
         stderr);

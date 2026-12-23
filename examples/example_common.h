@@ -1,7 +1,8 @@
 /* Boilerplate shared by the stand-alone examples (example_announce.c, example_request.c): a signal
  * flag, secure randomness, a monotonic clock, and a node attached to a running reticulum-c-node
  * (or any Reticulum TCP server interface) over TCP. Everything protocol-related stays in the
- * example files; this header only gets a node and host running. */
+ * example files; this header only gets a node and host running, and stamps what it announces and asks for, which
+ * nodes require since RNS 1.6.2. */
 #ifndef RETICULUM_C_EXAMPLE_COMMON_H
 #define RETICULUM_C_EXAMPLE_COMMON_H
 #define _POSIX_C_SOURCE 200809L
@@ -17,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include "tool_stamps.h"
 
 static volatile sig_atomic_t example_stopping;
 static void example_on_signal(int sig) {
@@ -36,6 +38,21 @@ static void example_print_hex(const uint8_t *data, size_t size) {
   size_t i;
   for (i = 0; i < size; ++i)
     printf("%02x", data[i]);
+}
+static const char *example_identity_file;
+/* After a destination is registered and before it is announced: finds its stamp (RNS 1.6), or takes the one saved in
+ * <identity file>.stamps. At the usual value of 25 the first search takes seconds; the environment's RNC_STAMP_VALUE
+ * sets another, 0 for none. */
+static inline void example_stamp_destination(rnc_node *node) {
+  const struct timespec pause = {0, 10000000};
+  tool_stamps_listen(node, example_identity_file, tool_stamp_default());
+  while (!example_stopping && !tool_stamps_ready()) {
+    tool_stamps_step();
+    nanosleep(&pause, NULL);
+  }
+  tool_stamps_step();
+  tool_stamps_stop();
+  tool_stamps_requests(node, tool_stamp_default());
 }
 /* Loads (or creates) the identity file, then makes a node and a host with one TCP interface: a client
  * connected to "host:port", or with `listen` a server accepting peers there. Returns 1 on success. */
@@ -61,6 +78,8 @@ static inline int example_open_peer(const char *connect, int listen, const char 
   *host = *node ? rnc_host_new(*node) : NULL;
   if (!*host)
     return 0;
+  example_identity_file = identity_file;
+  tool_stamps_requests(*node, tool_stamp_default()); /* path requests, at 15.8: milliseconds */
   memset(&hc, 0, sizeof(hc));
   hc.kind = listen ? RNC_HOST_TCP_LISTEN : RNC_HOST_TCP_CONNECT;
   hc.name = "example link";

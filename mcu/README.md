@@ -215,16 +215,18 @@ the T-Echo only, the battery. The figures are this firmware's own: the channel i
 includes the board's own sending, interference is a level at least 11 dB over the noise floor that is not a LoRa
 signal, the hour's load is of the whole hour (what came before the radio was turned on counts as quiet), and the T-Echo's charge is judged from the cell's voltage, which is rough.
 
-Destination stamp (RNS 1.6, all PlatformIO boards in node mode): networks running Reticulum 1.6 can
-refuse announces without a proof of work. A board does not search for it: the stamp depends only on the
-board's public data, so it is found elsewhere and loaded. `get stamp.material` prints what to stamp (it is
-empty until the board has run once and created its identity), `get stamp.status` says none, valid or
-stale, and `set stamp HEX` (28 hexadecimal digits) takes a stamp only if it meets the required value (25)
-over that material; `set stamp clear` removes it. The stamp is stored on `save`, under its own key
-beside the identity, and checked at every boot: one that does not fit this identity is ignored and shows as
-stale. With a stamp the board's announces carry it and the link request cost (12.5); without one they are
-unchanged. `reticulum-c-flash --port DEVICE --stamp` and the browser installer do all of this in one step.
-The ESP-IDF example application has no stamp console yet.
+Destination stamp (RNS 1.6, all PlatformIO boards in node mode): nodes running Reticulum 1.6.2 or this
+project's daemon refuse announces without a proof of work, so a board without a stamp cannot be reached
+through them; it says so in its log at every start. The board itself still accepts unstamped traffic. A board
+does not search for it: the stamp depends only on the board's public data, so it is found elsewhere and
+loaded. `get stamp.material` prints what to stamp (it is empty until the board has run once and created its
+identity), `get stamp.status` says none, valid or stale, and `set stamp HEX` (28 hexadecimal digits) takes a
+stamp only if it meets the required value (25) over that material; `set stamp clear` removes it. The stamp is
+stored on `save`, under its own key beside the identity, and checked at every boot: one that does not fit this
+identity is ignored and shows as stale. With a stamp the board's announces carry it and the link request cost
+(12.5); without one they are unchanged. `reticulum-c-flash --port DEVICE --stamp` and the browser installer do
+all of this in one step. The ESP-IDF example application has no stamp console yet, so its boards cannot be
+reached through such nodes.
 
 Bluetooth LE (all PlatformIO boards): in rnode mode the board can also be
 driven over Bluetooth, as a stock RNode is. It is off, and does not advertise, until you

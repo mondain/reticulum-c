@@ -39,6 +39,7 @@
 /* PATHFINDER_G (5s grace) + PATHFINDER_RW (0.5s window) before the one retry. */
 #define ANNOUNCE_RETRY_MS UINT64_C(5500)
 #define LOCAL_REBROADCASTS_MAX 2u
+#define ANNOUNCE_DEFER_MS UINT64_C(2500)
 #ifndef RNC_NODE_HELD
 #define RNC_NODE_HELD 32u
 #endif
@@ -75,6 +76,7 @@ typedef struct node_interface {
   rnc_tunnel_peer peer;
   double dst_cost, pr_cost; /* required stamp costs; negative means the node's policy */
   uint64_t filtered_announces, filtered_requests;
+  int announce_warned, request_warned; /* one without a sufficient stamp was logged as a warning */
   unsigned hop_limit; /* this interface's hop_limiter; 0: none */
 } node_interface;
 typedef struct node_known {
@@ -137,6 +139,9 @@ typedef struct node_destination {
   char name[128];
   uint8_t address[16], app[316];
   size_t size;
+  /* the second of the last announce sent, and a further one of that second, which waits until announce_due_ms */
+  int announced, announce_deferred;
+  uint64_t announce_timebase, announce_due_ms;
 } node_destination;
 typedef struct node_hash {
   uint8_t hash[32];
@@ -534,6 +539,7 @@ rnc_result rnc_node_add_interface(rnc_node *n, uint32_t id, uint32_t bitrate) {
       n->interfaces[i].ic_active = n->interfaces[i].pr_active = 0;
       n->interfaces[i].dst_cost = n->interfaces[i].pr_cost = -1.0;
       n->interfaces[i].filtered_announces = n->interfaces[i].filtered_requests = 0;
+      n->interfaces[i].announce_warned = n->interfaces[i].request_warned = 0;
       n->interfaces[i].has_tunnel = 0;
       n->interfaces[i].tunnel_sent = n->interfaces[i].synthesis_received = 0;
       n->interfaces[i].plain_synthesis = n->interfaces[i].has_reply_hash = 0;
@@ -756,6 +762,8 @@ static rnc_result destination_announce(rnc_node *n, node_destination *d,
                d->name, (unsigned)size);
     }
   }
+  d->announced = 1;
+  d->announce_timebase = unix_seconds;
   if (d->has_ratchet)
     return rnc_announce_create_ratchet(&d->identity, d->name, d->ratchet,
                                        data, size, unix_seconds, n->random,
@@ -763,19 +771,10 @@ static rnc_result destination_announce(rnc_node *n, node_destination *d,
   return rnc_announce_create(&d->identity, d->name, data, size,
                              unix_seconds, n->random, n->random_context, p);
 }
-rnc_result rnc_node_announce(rnc_node *n, const uint8_t destination[16],
-                             uint64_t unix_seconds, uint64_t now) {
-  node_destination *d;
+static rnc_result announce_queue(rnc_node *n, node_destination *d, uint64_t unix_seconds, uint64_t now) {
   rnc_packet p;
   size_t i;
   rnc_result r;
-  if (!n || !destination || now < n->now)
-    return RNC_INVALID;
-  d = destination_find(n, destination);
-  if (!d || d->type != RNC_SINGLE)
-    return RNC_STATE;
-  if (n->stamp_required && !d->has_stamp)
-    return RNC_AGAIN;
   if (queue_free(n) < interface_count(n))
     return RNC_AGAIN;
   r = destination_announce(n, d, unix_seconds, &p);
@@ -784,6 +783,33 @@ rnc_result rnc_node_announce(rnc_node *n, const uint8_t destination[16],
   for (i = 0; i < RNC_NODE_INTERFACES; i++)
     if (n->interfaces[i].id && n->interfaces[i].mode != RNC_MODE_ACCESS_POINT)
       queue(n, n->interfaces[i].id, &p, now);
+  return RNC_OK;
+}
+rnc_result rnc_node_announce(rnc_node *n, const uint8_t destination[16],
+                             uint64_t unix_seconds, uint64_t now) {
+  node_destination *d;
+  rnc_result r;
+  if (!n || !destination || now < n->now)
+    return RNC_INVALID;
+  d = destination_find(n, destination);
+  if (!d || d->type != RNC_SINGLE)
+    return RNC_STATE;
+  if (n->stamp_required && !d->has_stamp)
+    return RNC_AGAIN;
+  /* Only the same second is held back, not an earlier one as in the reference: a clock that was set back would
+   * otherwise keep the destination silent until it has caught up. */
+  if (d->announced && unix_seconds == d->announce_timebase) {
+    if (!d->announce_deferred) {
+      d->announce_deferred = 1;
+      d->announce_due_ms = after(now, ANNOUNCE_DEFER_MS);
+    }
+    n->now = now;
+    return RNC_OK;
+  }
+  r = announce_queue(n, d, unix_seconds, now);
+  if (r != RNC_OK)
+    return r;
+  d->announce_deferred = 0; /* this one says all that the deferred one would have */
   n->now = now;
   return RNC_OK;
 }
@@ -1209,7 +1235,13 @@ rnc_result rnc_node_check_link_request(const rnc_node *n, const uint8_t destinat
     return RNC_PROTOCOL;
   memcpy(material, destination, 16);
   memcpy(material + 16, request->data + 32, 32);
-  return rnc_netstamp_valid(material, sizeof(material), request->data, 32, cost) ? RNC_OK : RNC_AUTH;
+  if (!rnc_netstamp_valid(material, sizeof(material), request->data, 32, cost)) {
+    char label[33];
+    rnc_logf(RNC_LOG_DEBUG, "node", "refused a link request to %s: no sufficient stamp",
+             rnc_hex_label(destination, 16, label));
+    return RNC_AUTH;
+  }
+  return RNC_OK;
 }
 rnc_result rnc_node_interface_filtered_requests(const rnc_node *n, uint32_t interface_id, uint64_t *requests) {
   const node_interface *in;
@@ -2009,6 +2041,28 @@ rnc_result rnc_node_required_only(rnc_node *n, int on) {
   n->required_only = on != 0;
   return RNC_OK;
 }
+/* Enforcement drops an announce or a path request. Whoever runs an older peer sees only that nothing happens, so the
+ * first of either on an interface is a warning that names the option; the rest would fill the log. */
+static void unstamped_log(int *warned, const char *what, const uint8_t destination[16], uint32_t ingress) {
+  char label[33];
+  (void)rnc_hex_label(destination, 16, label);
+  if (!*warned)
+    rnc_logf(RNC_LOG_WARNING, "node", "dropped %s %s on interface %u: it came without a sufficient stamp. "
+             "enforce_stamps = No accepts these. Further ones on this interface are logged at debug level",
+             what, label, (unsigned)ingress);
+  else
+    rnc_logf(RNC_LOG_DEBUG, "node", "dropped %s %s on interface %u: no sufficient stamp", what, label, (unsigned)ingress);
+  *warned = 1;
+}
+static rnc_result announce_unstamped(rnc_node *n, uint32_t ingress, const rnc_packet *p) {
+  node_interface *in = interface(n, ingress);
+  if (in) {
+    unstamped_log(&in->announce_warned, "the announce of", p->destination, ingress);
+    in->filtered_announces++;
+  }
+  n->input_class = RNC_INPUT_FILTERED;
+  return RNC_OK;
+}
 static rnc_result announced(rnc_node *n, uint32_t ingress, rnc_packet *p,
                             uint64_t unix_seconds, uint64_t now) {
   rnc_announce a;
@@ -2035,24 +2089,14 @@ static rnc_result announced(rnc_node *n, uint32_t ingress, rnc_packet *p,
       return RNC_OK;
     }
   }
-  if (n->stamps.enabled && n->stamps.enforce_announces && !announce_stamp_prefilter(n, interface(n, ingress), p)) {
-    node_interface *in = interface(n, ingress);
-    if (in)
-      in->filtered_announces++;
-    n->input_class = RNC_INPUT_FILTERED;
-    return RNC_OK;
-  }
+  if (n->stamps.enabled && n->stamps.enforce_announces && !announce_stamp_prefilter(n, interface(n, ingress), p))
+    return announce_unstamped(n, ingress, p);
   r = rnc_announce_verify(p, &a);
   if (r != RNC_OK)
     return r;
   stamped = announce_stamp_check(n, interface(n, ingress), &a, &link_cost);
-  if (n->stamps.enabled && n->stamps.enforce_announces && !stamped) {
-    node_interface *in = interface(n, ingress);
-    if (in)
-      in->filtered_announces++;
-    n->input_class = RNC_INPUT_FILTERED;
-    return RNC_OK;
-  }
+  if (n->stamps.enabled && n->stamps.enforce_announces && !stamped)
+    return announce_unstamped(n, ingress, p);
   if (rnc_node_is_blackholed(n, a.identity.hash, unix_seconds)) {
     char label[33];
     rnc_logf(RNC_LOG_DEBUG, "node", "dropped announce from blackholed identity %s",
@@ -2232,6 +2276,7 @@ static rnc_result requested(rnc_node *n, uint32_t ingress,
     memcpy(material + 16, request.tag, 16);
     if (!request.has_stamp || request.tag_size != 16 ||
         !rnc_netstamp_valid(material, sizeof(material), request.stamp, sizeof(request.stamp), cost)) {
+      unstamped_log(&in->request_warned, "a path request for", request.destination, ingress);
       in->filtered_requests++;
       n->input_class = RNC_INPUT_FILTERED;
       return RNC_OK;
@@ -2955,6 +3000,12 @@ rnc_result rnc_node_tick(rnc_node *n, uint64_t unix_seconds, uint64_t now) {
       n->held[best].used = 0;
       in->ic_held_release = now + ic_ms(in->ingress.held_release_interval_s, 5u);
     }
+  }
+  for (i = 0; i < RNC_NODE_DESTINATIONS; i++) {
+    node_destination *d = &n->destinations[i];
+    if (d->used && d->announce_deferred && d->announce_due_ms <= now &&
+        announce_queue(n, d, unix_seconds, now) != RNC_AGAIN) /* with a full queue the next tick tries again */
+      d->announce_deferred = 0;
   }
   for (i = 0; i < RNC_NODE_ANNOUNCES; i++) {
     node_announce *a = &n->announces[i];

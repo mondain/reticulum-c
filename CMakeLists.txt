@@ -147,7 +147,7 @@ if(BUILD_TESTING)
     endif()
     add_executable(test_node tests/test_node.c)
     target_link_libraries(test_node PRIVATE reticulum_c)
-    foreach(case paths routing mesh discovery guards state local local_pr destinations destination_data request_path_options hops_to announce_hop_limit gravity drops accepts_links input_class ingress_state hop_filter type_filter)
+    foreach(case paths routing mesh discovery guards state local local_pr destinations destination_data request_path_options hops_to announce_hop_limit announce_same_second announce_deferred_full gravity drops accepts_links input_class ingress_state hop_filter type_filter)
         add_test(NAME reticulum_node_${case} COMMAND test_node ${case})
     endforeach()
     add_executable(test_receipt tests/test_receipt.c)
@@ -668,6 +668,12 @@ if(UNIX AND RNC_BUILD_HOST AND RNC_HAVE_OPENSSL)
             add_test(NAME reticulum_node_process_rnid_request COMMAND test_node_process
                 $<TARGET_FILE:reticulum-c-node> rnid_request $<TARGET_FILE:reticulum-c-ctl>)
             set_tests_properties(reticulum_node_process_rnid_request PROPERTIES LABELS network TIMEOUT 60)
+            add_test(NAME reticulum_node_process_enforce_default COMMAND test_node_process
+                $<TARGET_FILE:reticulum-c-node> enforce_default)
+            set_tests_properties(reticulum_node_process_enforce_default PROPERTIES LABELS network TIMEOUT 60)
+            add_test(NAME reticulum_node_process_enforce_announce_tool COMMAND test_node_process
+                $<TARGET_FILE:reticulum-c-node> enforce_announce_tool $<TARGET_FILE:reticulum-c-ctl>)
+            set_tests_properties(reticulum_node_process_enforce_announce_tool PROPERTIES LABELS network TIMEOUT 60)
             if(CMAKE_SYSTEM_NAME STREQUAL "Linux") # connects from several 127.x addresses
                 add_test(NAME reticulum_node_process_filters COMMAND test_node_process
                     $<TARGET_FILE:reticulum-c-node> filters)
@@ -752,6 +758,12 @@ if(UNIX AND RNC_BUILD_HOST AND RNC_HAVE_OPENSSL)
                     "${RNC_REFERENCE_DIR}" ${Python3_EXECUTABLE})
                 set_tests_properties(reticulum_node_process_stamps_enforcing_rns
                     PROPERTIES LABELS "reticulum_interop;network" TIMEOUT 240)
+                add_test(NAME reticulum_node_process_defaults_rns COMMAND ${CMAKE_COMMAND} -E env
+                    "PYTHONPATH=${RNC_REFERENCE_DIR}:${RNC_INTEROP_PYTHONPATH}"
+                    $<TARGET_FILE:test_node_process> $<TARGET_FILE:reticulum-c-node> defaults_ref
+                    "${RNC_REFERENCE_DIR}" ${Python3_EXECUTABLE})
+                set_tests_properties(reticulum_node_process_defaults_rns
+                    PROPERTIES LABELS "reticulum_interop;network" TIMEOUT 300)
                 add_test(NAME reticulum_node_process_links_enforcing_rns COMMAND ${CMAKE_COMMAND} -E env
                     "PYTHONPATH=${RNC_REFERENCE_DIR}:${RNC_INTEROP_PYTHONPATH}"
                     $<TARGET_FILE:test_node_process> $<TARGET_FILE:reticulum-c-node> links_enforcing_ref

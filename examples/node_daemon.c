@@ -1168,13 +1168,14 @@ static int read_config(const char *path, config *c) {
   c->control_port = 37429;
   c->loglevel = RNC_LOG_NOTICE;
   c->stamps.enabled = 1;
+  c->stamps.enforce_announces = c->stamps.enforce_link_requests = 1; /* path requests go with announces, as RNS 1.6.2 */
   c->stamps.destination_cost = 23.5;
   c->stamps.pr_cost = 15.8;
   c->stamps.lr_cost = 12.5;
   c->destination_value = 25.0;
   c->pr_value = 15.8;
   c->lr_stamp_timeout = c->pr_stamp_timeout = 15.0;
-  c->stamp_destinations = c->stamp_prs = 1;
+  c->stamp_destinations = c->stamp_prs = c->always_stamp_lrs = 1;
   c->worker_niceness = 16;
   file = fopen(path, "r");
   if (!file)
@@ -2293,12 +2294,13 @@ static const char *example_config =
     "\n"
     "# Network stamps (RNS 1.6). Costs are fractional; a stamp costs about 2^cost hashes. The _cost options say\n"
     "# what this node requires of others, the _value options what it puts on what it emits. Interfaces take\n"
-    "# destination_cost and pr_cost of their own.\n"
+    "# destination_cost and pr_cost of their own. With enforce_stamps, the default since RNS 1.6.2, announces,\n"
+    "# path requests and link requests without a sufficient stamp are dropped: what RNS before 1.6 sends has none.\n"
     "[stamps]\n"
-    "# enforce_stamps = No\n"
+    "# enforce_stamps = Yes\n"
     "# stamp_destinations = Yes\n"
     "# stamp_prs = Yes\n"
-    "# always_stamp_lrs = No\n"
+    "# always_stamp_lrs = Yes\n"
     "destination_cost = 23.5\n"
     "# destination_value = 25.0\n"
     "# pr_cost = 15.8\n"
