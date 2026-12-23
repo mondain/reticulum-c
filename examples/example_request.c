@@ -101,6 +101,7 @@ static int run_server(rnc_node *node, rnc_host *host, rnc_identity *id) {
   example_print_hex(destination, 16);
   puts(">");
   fflush(stdout);
+  example_stamp_destination(node);
   while (!example_stopping) {
     rnc_host_status status;
     pump(host, responder, NULL);

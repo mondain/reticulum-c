@@ -6724,7 +6724,8 @@ static void examples_test(const char *exe, const char *announce, const char *req
   write_identity(id_b, 50, hash);
   write_identity(id_s, 95, hash);
   CHECK(snprintf(text, sizeof(text),
-                 "[reticulum]\nenable_transport = Yes\nshare_instance = No\n[interfaces]\n[[TCP]]\n"
+                 "[reticulum]\nenable_transport = Yes\nshare_instance = No\n[stamps]\nenforce_stamps = Yes\ndestination_cost = 8\npr_cost = 8\n"
+                 "[interfaces]\n[[TCP]]\n"
                  "type = TCPServerInterface\nlisten_ip = 127.0.0.1\nlisten_port = %u\n",
                  port) > 0);
   config_file(cfg, text);
@@ -6817,7 +6818,9 @@ static void x_limits(const char *exe, const char *x) {
         snprintf(connect, sizeof(connect), "127.0.0.1:%u", port) > 0);
   write_identity(idb, 21, hash_b);
   write_identity(idc, 77, hash_c);
-  transport_config(cfg, port);
+  /* spawn_cp starts listeners without stamps, so not transport_config */
+  write_config(cfg, "[reticulum]\nenable_transport = Yes\nshare_instance = No\n[interfaces]\n[[TCP]]\n"
+               "type = TCPServerInterface\nlisten_ip = 127.0.0.1\nlisten_port = %u\n", port);
   daemon = start(exe, cfg, key, admin, &dfd);
   ready_line(dfd, node_id);
   {
@@ -7933,6 +7936,20 @@ static void feed_stamped_announce(int fd, char hex[33]) {
   for (k = 0; k < 16; ++k)
     CHECK(snprintf(hex + 2 * k, 3, "%02x", a.destination[k]) == 2);
 }
+/* Two requests for a path, without stamps, as RNS before 1.6 sends them. */
+static void feed_path_request(int fd) {
+  uint8_t dest[16] = {7}, tag[16], raw[RNC_MAX_MTU], framed[RNC_HOST_FRAME_MAX];
+  size_t raw_size, framed_size;
+  rnc_packet p;
+  unsigned k;
+  for (k = 0; k < 2; ++k) {
+    memset(tag, (int)k + 1, sizeof(tag));
+    CHECK(rnc_path_request_create(dest, NULL, tag, sizeof(tag), &p) == RNC_OK);
+    CHECK(rnc_packet_encode(&p, raw, sizeof(raw), &raw_size) == RNC_OK &&
+          rnc_host_frame_encode(RNC_HOST_HDLC, 0, raw, raw_size, framed, sizeof(framed), &framed_size) == RNC_OK);
+    CHECK(write(fd, framed, framed_size) == (ssize_t)framed_size);
+  }
+}
 /* Without a [stamps] section the daemon takes only stamped announces, and says once per interface what it drops and
  * which option changes that; enforce_stamps = No takes all. */
 static void enforce_default(const char *exe) {
@@ -7965,14 +7982,54 @@ static void enforce_default(const char *exe) {
       feed_stamped_announce(a, hex);
       CHECK(path_appears(admin, hex));
     }
+    feed_path_request(a);
+    live_sleep(300);
     read_text(logfile, log, sizeof(log));
-    CHECK(count_in(log, "without a sufficient stamp") == (off ? 0u : 1u));
-    CHECK(count_in(log, "enforce_stamps") == (off ? 0u : 1u));
+    CHECK(count_in(log, "dropped the announce of") == (off ? 0u : 1u));
+    CHECK(count_in(log, "dropped a path request for") == (off ? 0u : 1u));
+    CHECK(count_in(log, "enforce_stamps") == (off ? 0u : 2u));
     close(a);
     stop(p, fd);
   }
   remove_tree(dir);
   puts("node default enforcement tests passed");
+}
+static void hash_after(const char *line, const char *prefix, char hash[33]);
+/* `ctl id --announce` against a daemon that enforces by default: stamped, and with the saved stamp the next time. */
+static void enforce_announce_tool(const char *exe, const char *ctl) {
+  char dir[] = "/tmp/rnc-enforce-id-XXXXXX", cfg[300], key[300], admin[300], text[1024], id[33], idfile[300],
+       saved[320], out[4096], port_arg[16], hex[33], unstamped[33], heard[4096];
+  const unsigned data = unused_port(), control = unused_port();
+  struct stat st;
+  pid_t p;
+  int fd;
+  CHECK(mkdtemp(dir));
+  CHECK(snprintf(cfg, sizeof(cfg), "%s/config", dir) > 0 && snprintf(key, sizeof(key), "%s/identity", dir) > 0);
+  CHECK(snprintf(admin, sizeof(admin), "%s/admin", dir) > 0 && snprintf(idfile, sizeof(idfile), "%s/id", dir) > 0);
+  CHECK(snprintf(saved, sizeof(saved), "%s.stamps", idfile) > 0 && snprintf(port_arg, sizeof(port_arg), "%u", data) > 0);
+  CHECK(snprintf(text, sizeof(text),
+                 "[reticulum]\nenable_transport = No\nshare_instance = Yes\nshared_instance_type = tcp\n"
+                 "shared_instance_port = %u\ninstance_control_port = %u\n[stamps]\ndestination_cost = 8\n",
+                 data, control) > 0);
+  plain_config_file(cfg, text);
+  write_identity(idfile, 61, hex);
+  p = start(exe, cfg, key, admin, &fd);
+  ready_line(fd, id);
+  CHECK(ctl_run(ctl, out, sizeof(out), "id", "-i", idfile, "-a", "enforce.none", "--stamp-value", "0", "--data-port",
+                port_arg, NULL) == 0);
+  hash_after(out, "destination <", unstamped);
+  CHECK(stat(saved, &st)); /* nothing was searched */
+  CHECK(ctl_run(ctl, out, sizeof(out), "id", "-i", idfile, "-a", "enforce.tool", "--stamp-value", "10", "--data-port",
+                port_arg, NULL) == 0);
+  hash_after(out, "destination <", hex);
+  CHECK(!stat(saved, &st) && (st.st_mode & 077) == 0);
+  /* the paths went with the tool's connection, but the daemon names each announce that it takes */
+  memset(heard, 0, sizeof(heard));
+  read_until(fd, hex, heard, sizeof(heard), 5);
+  CHECK(!strstr(heard, unstamped));
+  stop(p, fd);
+  remove_tree(dir);
+  puts("stamped identity announce tests passed");
 }
 /* [filter], per interface hop_limiter, BackboneInterface's client_limit and the blocked_ips file. */
 static void filters(const char *exe) {
@@ -8407,7 +8464,8 @@ static void chat_examples(const char *exe, const char *broadcast, const char *gr
         snprintf(admin, sizeof(admin), "%s/admin", dir) > 0 && snprintf(store, sizeof(store), "%s/ratchets", dir) > 0);
   CHECK(snprintf(connect, sizeof(connect), "127.0.0.1:%u", port) > 0);
   CHECK(snprintf(text, sizeof(text),
-                 "[reticulum]\nenable_transport = Yes\nshare_instance = No\n[interfaces]\n[[TCP]]\n"
+                 "[reticulum]\nenable_transport = Yes\nshare_instance = No\n[stamps]\nenforce_stamps = Yes\ndestination_cost = 8\npr_cost = 8\n"
+                 "[interfaces]\n[[TCP]]\n"
                  "type = TCPServerInterface\nlisten_ip = 127.0.0.1\nlisten_port = %u\n", port) > 0);
   config_file(cfg, text);
   daemon = start(exe, cfg, key, admin, &dfd);
@@ -8561,10 +8619,12 @@ static void example_says(live_proc *p, const char *text) {
     CHECK(0);
   }
 }
+/* A transport node that requires stamps, cheap ones: the examples stamp what they send. */
 static void transport_config(const char *cfg, unsigned port) {
   char text[512];
   CHECK(snprintf(text, sizeof(text),
-                 "[reticulum]\nenable_transport = Yes\nshare_instance = No\n[interfaces]\n[[TCP]]\n"
+                 "[reticulum]\nenable_transport = Yes\nshare_instance = No\n[stamps]\nenforce_stamps = Yes\ndestination_cost = 8\npr_cost = 8\n"
+               "[interfaces]\n[[TCP]]\n"
                  "type = TCPServerInterface\nenabled = Yes\nlisten_ip = 127.0.0.1\nlisten_port = %u\n", port) > 0);
   config_file(cfg, text);
 }
@@ -9093,6 +9153,8 @@ int main(int argc, char **argv) {
     ctl_rnsd(argv[3], argv[4], argv[5]);
   else if (!strcmp(argv[2], "backbone_device") && argc == 3)
     backbone_device(argv[1]);
+  else if (!strcmp(argv[2], "enforce_announce_tool") && argc == 4)
+    enforce_announce_tool(argv[1], argv[3]);
   else if (!strcmp(argv[2], "enforce_default"))
     enforce_default(argv[1]);
   else if (!strcmp(argv[2], "filters"))

@@ -1477,7 +1477,7 @@ was measured before following it is in [the inventory](docs/superpowers/notes/rn
   new one is sent. RNS 1.6.0 and older and reticulum-c 0.9.2 and older do not list interfaces announced by
   this version.
 - **Stamps are required by default** in `reticulum-c-node`, for announces, path requests and link requests. The
-  first announce dropped on an interface is logged as a warning. `enforce_stamps = No` turns this off here; in
+  first announce and the first path request dropped on an interface are logged as warnings. `enforce_stamps = No` turns this off here; in
   1.6.2 itself the option has no effect. `rnc_node_new`, the tools and the boards do not enforce.
 - **Every link request is stamped**, at 12.5 for a destination that announced no cost.
 - **Two announces of a destination in one second**: the second goes out 2.5 s later, further ones are dropped.
@@ -1492,6 +1492,8 @@ Interop tests that are not about stamps run the reference with enforcement switc
 | `reticulum_node_process_disc_listen_ref`, `..._disc_list_rns` | discovery with the unmodified reference |
 | `reticulum_node_process_links_enforcing_rns` | links to an enforcing reference destination: a stamped request opens one, an unstamped one does not |
 | `reticulum_node_process_enforce_default` | a daemon without a `[stamps]` section drops an unstamped announce and warns once, takes one stamped at 23.5, and takes all with `enforce_stamps = No` |
+| `reticulum_node_process_enforce_announce_tool` | `ctl id --announce` reaches such a daemon with its stamp, and not with `--stamp-value 0` |
+| `reticulum_node_process_examples`, `..._chat_examples`, `..._link_examples`, `..._stream_examples` | the example programs through a daemon that requires stamps |
 | `reticulum_node_process_defaults_rns` | daemon, reference transport node and reference peer, all with default stamp settings: path found and link opened. The reference's own announces at 25.0 are not tested, their search takes minutes |
 | `reticulum_node_announce_same_second`, `..._announce_deferred_full` | the deferral, its content and time, a full queue |
 

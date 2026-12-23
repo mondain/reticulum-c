@@ -76,7 +76,7 @@ typedef struct node_interface {
   rnc_tunnel_peer peer;
   double dst_cost, pr_cost; /* required stamp costs; negative means the node's policy */
   uint64_t filtered_announces, filtered_requests;
-  int stamp_warned; /* an announce without a sufficient stamp was logged as a warning */
+  int announce_warned, request_warned; /* one without a sufficient stamp was logged as a warning */
   unsigned hop_limit; /* this interface's hop_limiter; 0: none */
 } node_interface;
 typedef struct node_known {
@@ -539,7 +539,7 @@ rnc_result rnc_node_add_interface(rnc_node *n, uint32_t id, uint32_t bitrate) {
       n->interfaces[i].ic_active = n->interfaces[i].pr_active = 0;
       n->interfaces[i].dst_cost = n->interfaces[i].pr_cost = -1.0;
       n->interfaces[i].filtered_announces = n->interfaces[i].filtered_requests = 0;
-      n->interfaces[i].stamp_warned = 0;
+      n->interfaces[i].announce_warned = n->interfaces[i].request_warned = 0;
       n->interfaces[i].has_tunnel = 0;
       n->interfaces[i].tunnel_sent = n->interfaces[i].synthesis_received = 0;
       n->interfaces[i].plain_synthesis = n->interfaces[i].has_reply_hash = 0;
@@ -1235,7 +1235,13 @@ rnc_result rnc_node_check_link_request(const rnc_node *n, const uint8_t destinat
     return RNC_PROTOCOL;
   memcpy(material, destination, 16);
   memcpy(material + 16, request->data + 32, 32);
-  return rnc_netstamp_valid(material, sizeof(material), request->data, 32, cost) ? RNC_OK : RNC_AUTH;
+  if (!rnc_netstamp_valid(material, sizeof(material), request->data, 32, cost)) {
+    char label[33];
+    rnc_logf(RNC_LOG_DEBUG, "node", "refused a link request to %s: no sufficient stamp",
+             rnc_hex_label(destination, 16, label));
+    return RNC_AUTH;
+  }
+  return RNC_OK;
 }
 rnc_result rnc_node_interface_filtered_requests(const rnc_node *n, uint32_t interface_id, uint64_t *requests) {
   const node_interface *in;
@@ -2035,20 +2041,23 @@ rnc_result rnc_node_required_only(rnc_node *n, int on) {
   n->required_only = on != 0;
   return RNC_OK;
 }
-/* Enforcement drops an announce. Whoever runs an older peer sees only that it never appears, so the first one on an
- * interface is a warning that names the option; the rest would fill the log. */
+/* Enforcement drops an announce or a path request. Whoever runs an older peer sees only that nothing happens, so the
+ * first of either on an interface is a warning that names the option; the rest would fill the log. */
+static void unstamped_log(int *warned, const char *what, const uint8_t destination[16], uint32_t ingress) {
+  char label[33];
+  (void)rnc_hex_label(destination, 16, label);
+  if (!*warned)
+    rnc_logf(RNC_LOG_WARNING, "node", "dropped %s %s on interface %u: it came without a sufficient stamp. "
+             "enforce_stamps = No accepts these. Further ones on this interface are logged at debug level",
+             what, label, ingress);
+  else
+    rnc_logf(RNC_LOG_DEBUG, "node", "dropped %s %s on interface %u: no sufficient stamp", what, label, ingress);
+  *warned = 1;
+}
 static rnc_result announce_unstamped(rnc_node *n, uint32_t ingress, const rnc_packet *p) {
   node_interface *in = interface(n, ingress);
-  char label[33];
-  (void)rnc_hex_label(p->destination, 16, label);
-  if (in && !in->stamp_warned)
-    rnc_logf(RNC_LOG_WARNING, "node", "dropped the announce of %s on interface %u: it came without a sufficient stamp. "
-             "enforce_stamps = No accepts such announces. Further ones on this interface are logged at debug level",
-             label, ingress);
-  else
-    rnc_logf(RNC_LOG_DEBUG, "node", "dropped the announce of %s on interface %u: no sufficient stamp", label, ingress);
   if (in) {
-    in->stamp_warned = 1;
+    unstamped_log(&in->announce_warned, "the announce of", p->destination, ingress);
     in->filtered_announces++;
   }
   n->input_class = RNC_INPUT_FILTERED;
@@ -2267,6 +2276,7 @@ static rnc_result requested(rnc_node *n, uint32_t ingress,
     memcpy(material + 16, request.tag, 16);
     if (!request.has_stamp || request.tag_size != 16 ||
         !rnc_netstamp_valid(material, sizeof(material), request.stamp, sizeof(request.stamp), cost)) {
+      unstamped_log(&in->request_warned, "a path request for", request.destination, ingress);
       in->filtered_requests++;
       n->input_class = RNC_INPUT_FILTERED;
       return RNC_OK;

@@ -51,6 +51,7 @@ int main(int argc, char **argv) {
   example_print_hex(destination, 16);
   puts(">");
   fflush(stdout);
+  example_stamp_destination(node);
   while (!example_stopping && (!count || heard < count)) {
     rnc_host_event event;
     rnc_host_status status;

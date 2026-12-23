@@ -117,10 +117,12 @@ stop getting through a daemon with default settings:
 
 - RNS before 1.6 and reticulum-c before network stamps, which do not stamp;
 - boards without a loaded stamp (`reticulum-c-flash --port DEVICE --stamp`, see [mcu/README.md](mcu/README.md));
-- tools run with `--stamp-value 0` or a value below the required cost.
+- tools run with `--stamp-value 0` or a value below the required cost;
+- your own programs made with the library, also those attached to the shared instance, unless they load a
+  destination stamp and set a stamp provider for path requests (`examples/example_common.h` shows both).
 
-The first announce an interface drops for this is logged as a warning, and `reticulum-c-ctl status -F`
-counts them. To accept unstamped traffic, put this in the configuration:
+The first announce and the first path request that a connection has dropped for this are logged as warnings, the
+rest at debug level; `reticulum-c-ctl status -F` counts the announces while the connection lasts. To accept unstamped traffic, put this in the configuration:
 
 ```ini
 [stamps]
@@ -128,13 +130,14 @@ enforce_stamps = No
 ```
 
 The option works here. In the reference 1.6.2 it has no effect: a reference node of that version always
-enforces. Programs made with the library (`rnc_node_new`) and the boards accept unstamped traffic as before.
+enforces. Programs made with the library (`rnc_node_new`) and the boards still accept unstamped traffic themselves.
 
 The tools stamp, with the reference's values, so they work on a network that enforces:
 
 - **Announces.** A listener (`reticulum-c-cp -l`, `-x -l`, `-sh -l`, `reticulum-c-git`) searches a stamp of
   value 25 on one thread per core and announces once it has it: seconds on a desktop, longer on a small
-  board. It is saved in `<identity file>.stamps`, so later runs start at once.
+  board. It is saved in `<identity file>.stamps`, so later runs start at once. `reticulum-c-ctl id --announce`
+  does the same before it announces.
 - **Path requests.** `cp`, `x`, `sh`, the git tools and `ctl` stamp them at 15.8, which takes milliseconds.
 - **Settings.** `--stamp-value N` (`cp`, `x`, `sh`, `git`, `ctl`) or the environment's `RNC_STAMP_VALUE`
   (also read by `git-remote` and `git-admin`) sets the announce value. 0 turns the tool's announce and path
@@ -158,6 +161,7 @@ traffic. As in RNS 1.6, discarded bytes are not counted as received.
 
 Small programs in `examples/example_*.c`, built as `reticulum-c-example-*`. Each file starts with its
 usage. Where the table says "interoperates", the example has been run against that reference program.
+They stamp what they announce and ask for, as the tools do: the first start of one that announces takes seconds.
 
 | Example | Shows | Against the reference |
 | --- | --- | --- |

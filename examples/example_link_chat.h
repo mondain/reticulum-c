@@ -199,6 +199,7 @@ static int chat_server(rnc_node *node, rnc_host *host, const rnc_identity *id, c
   example_print_hex(links.destination, 16);
   puts("> running, waiting for a connection.");
   fflush(stdout);
+  example_stamp_destination(node);
   while (!example_stopping && example_links_step(&links)) {
     example_announce_now_and_then(node, host, links.destination, &last_announce);
     for (i = 0; i < EXAMPLE_LINKS; ++i)

@@ -671,6 +671,9 @@ if(UNIX AND RNC_BUILD_HOST AND RNC_HAVE_OPENSSL)
             add_test(NAME reticulum_node_process_enforce_default COMMAND test_node_process
                 $<TARGET_FILE:reticulum-c-node> enforce_default)
             set_tests_properties(reticulum_node_process_enforce_default PROPERTIES LABELS network TIMEOUT 60)
+            add_test(NAME reticulum_node_process_enforce_announce_tool COMMAND test_node_process
+                $<TARGET_FILE:reticulum-c-node> enforce_announce_tool $<TARGET_FILE:reticulum-c-ctl>)
+            set_tests_properties(reticulum_node_process_enforce_announce_tool PROPERTIES LABELS network TIMEOUT 60)
             if(CMAKE_SYSTEM_NAME STREQUAL "Linux") # connects from several 127.x addresses
                 add_test(NAME reticulum_node_process_filters COMMAND test_node_process
                     $<TARGET_FILE:reticulum-c-node> filters)

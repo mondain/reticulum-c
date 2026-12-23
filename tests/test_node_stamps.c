@@ -244,10 +244,13 @@ static void pr_stamp(void) {
   policy.enforce_announces = 1;
   policy.pr_cost = 8.0;
   CHECK(rnc_node_set_stamp_policy(n, &policy) == RNC_OK);
+  warnings = 0; /* the first one refused on an interface is worth a warning, as with announces */
+  rnc_log_set_handler(count_warnings, NULL);
   p = request(dest, UNSTAMPED, 0, 48);
-  CHECK(rnc_node_input(n, 1, &p, 1000, ++clock_ms) == RNC_OK && answers(n, dest) == 0);
+  CHECK(rnc_node_input(n, 1, &p, 1000, ++clock_ms) == RNC_OK && answers(n, dest) == 0 && warnings == 1);
   p = request(dest, WEAK, 8.0, 64);
-  CHECK(rnc_node_input(n, 1, &p, 1000, ++clock_ms) == RNC_OK && answers(n, dest) == 0);
+  CHECK(rnc_node_input(n, 1, &p, 1000, ++clock_ms) == RNC_OK && answers(n, dest) == 0 && warnings == 1);
+  rnc_log_set_handler(NULL, NULL);
   CHECK(rnc_node_interface_filtered_requests(n, 1, &filtered) == RNC_OK && filtered == 2);
   p = request(dest, VALID, 8.0, 64);
   CHECK(rnc_node_input(n, 1, &p, 1000, ++clock_ms) == RNC_OK && answers(n, dest) >= 1);
