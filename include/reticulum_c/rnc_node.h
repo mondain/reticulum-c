@@ -253,6 +253,9 @@ rnc_result rnc_node_send_single(rnc_node *node, const uint8_t destination[16], c
 rnc_result rnc_node_set_destination_data(rnc_node *node,
                                          const uint8_t destination[16],
                                          const void *app_data, size_t size);
+/* Announces a SINGLE destination on every interface. An announce carries whole seconds, and receivers take a second
+ * one of the same second for a replay, so that one goes out 2.5 s later from rnc_node_tick, with the app data and
+ * time of then; further ones until then are dropped. Both return RNC_OK (as RNS 1.6.2). */
 rnc_result rnc_node_announce(rnc_node *node, const uint8_t destination[16],
                              uint64_t unix_seconds, uint64_t now_ms);
 rnc_result rnc_node_request_path(rnc_node *node, const uint8_t destination[16],

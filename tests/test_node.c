@@ -943,6 +943,85 @@ static void accepts_links(void) {
         rnc_node_set_accepts_links(n, dest, 2) == RNC_INVALID);
   rnc_node_free(n);
 }
+/* What a tick sends of a destination's announces, over all interfaces; the time in the last one. */
+static unsigned announces_out(rnc_node *n, const uint8_t destination[16], uint64_t unix_seconds, uint64_t now,
+                              uint64_t *stamped_at) {
+  rnc_node_event e;
+  unsigned count = 0, i;
+  CHECK(rnc_node_tick(n, unix_seconds, now) == RNC_OK);
+  while (rnc_node_poll(n, &e) == RNC_OK)
+    if (e.type == RNC_NODE_SEND && !memcmp(e.packet.destination, destination, 16)) {
+      ++count;
+      for (*stamped_at = 0, i = 79; i < 84; ++i) /* after the keys, the name hash and five random bytes */
+        *stamped_at = *stamped_at << 8 | e.packet.data[i];
+    }
+  return count;
+}
+/* An announce carries whole seconds, and receivers take a second one of the same second for a replay of the first. */
+static void announce_same_second(void) {
+  rnc_identity id = identity();
+  rnc_node *n = rnc_node_new(&id, 0, rng, NULL);
+  uint8_t dest[16], other[16], tag[16] = {5};
+  rnc_packet request;
+  uint64_t at = 0;
+  CHECK(n && rnc_node_add_interface(n, 1, 1000000000) == RNC_OK);
+  CHECK(rnc_node_add_destination(n, &id, "node.twice", "a", 1, dest) == RNC_OK);
+  CHECK(rnc_node_add_destination(n, &id, "node.other", NULL, 0, other) == RNC_OK);
+  CHECK(rnc_node_announce(n, dest, 1000, 1) == RNC_OK && announces_out(n, dest, 1000, 10, &at) == 1 && at == 1000);
+  CHECK(rnc_node_announce(n, dest, 1000, 11) == RNC_OK && announces_out(n, dest, 1000, 20, &at) == 0); /* deferred */
+  CHECK(rnc_node_announce(n, dest, 1000, 21) == RNC_OK && announces_out(n, dest, 1000, 30, &at) == 0); /* dropped */
+  CHECK(rnc_node_announce(n, other, 1000, 31) == RNC_OK && announces_out(n, other, 1000, 40, &at) == 1); /* its own */
+  CHECK(rnc_node_set_destination_data(n, dest, "new", 3) == RNC_OK); /* what counts is the data at sending */
+  CHECK(announces_out(n, dest, 1002, 2510, &at) == 0);
+  CHECK(announces_out(n, dest, 1002, 2511, &at) == 1 && at == 1002); /* once, with the time of sending */
+  CHECK(announces_out(n, dest, 1010, 9000, &at) == 0);
+  /* a clock that steps back does not hold an announce up */
+  CHECK(rnc_node_announce(n, dest, 900, 9001) == RNC_OK && announces_out(n, dest, 900, 9010, &at) == 1 && at == 900);
+  /* an announce in a later second makes the deferred one superfluous */
+  CHECK(rnc_node_announce(n, dest, 900, 9011) == RNC_OK && announces_out(n, dest, 900, 9020, &at) == 0);
+  CHECK(rnc_node_announce(n, dest, 901, 9900) == RNC_OK && announces_out(n, dest, 901, 9910, &at) == 1);
+  CHECK(announces_out(n, dest, 904, 13000, &at) == 0);
+  /* a path response goes out at once, and the next announce is compared with it */
+  CHECK(rnc_path_request_create(dest, NULL, tag, sizeof(tag), &request) == RNC_OK);
+  CHECK(rnc_node_input(n, 1, &request, 905, 14000) == RNC_OK && announces_out(n, dest, 905, 15000, &at) == 1);
+  CHECK(rnc_node_announce(n, dest, 905, 15001) == RNC_OK && announces_out(n, dest, 905, 15010, &at) == 0);
+  CHECK(announces_out(n, dest, 908, 17501, &at) == 1);
+  /* a node whose clock is not set yet has announced nothing at time 0 */
+  rnc_node_free(n);
+  n = rnc_node_new(&id, 0, rng, NULL);
+  CHECK(n && rnc_node_add_interface(n, 1, 1000000000) == RNC_OK);
+  CHECK(rnc_node_add_destination(n, &id, "node.twice", NULL, 0, dest) == RNC_OK);
+  CHECK(rnc_node_announce(n, dest, 0, 1) == RNC_OK && announces_out(n, dest, 0, 10, &at) == 1 && at == 0);
+  rnc_node_free(n);
+  rnc_identity_clear(&id);
+}
+/* A deferred announce that finds no room in the queue waits for it. */
+static void announce_deferred_full(void) {
+  rnc_identity id = identity();
+  rnc_node *n = rnc_node_new(&id, 0, rng, NULL);
+  uint8_t dest[16], other[16];
+  uint64_t at = 0, now;
+  unsigned k, out = 0;
+  char name[32];
+  rnc_result r = RNC_OK;
+  for (k = 1; k <= 8; ++k) /* slow enough that one announce takes the interface more than a minute */
+    CHECK(rnc_node_add_interface(n, k, 1000) == RNC_OK);
+  CHECK(rnc_node_add_destination(n, &id, "node.twice", NULL, 0, dest) == RNC_OK);
+  CHECK(rnc_node_announce(n, dest, 1000, 1) == RNC_OK && announces_out(n, dest, 1000, 1, &at) == 8);
+  CHECK(rnc_node_announce(n, dest, 1000, 2) == RNC_OK);
+  for (k = 0; k < 64 && r == RNC_OK; ++k) {
+    CHECK(snprintf(name, sizeof(name), "node.fill%u", k) > 0);
+    CHECK(rnc_node_add_destination(n, &id, name, NULL, 0, other) == RNC_OK);
+    r = rnc_node_announce(n, other, 1000, 3);
+  }
+  CHECK(r == RNC_AGAIN);
+  CHECK(announces_out(n, dest, 1003, 2502, &at) == 0);
+  for (now = 100000; now < 3000000; now += 100000)
+    out += announces_out(n, dest, 1000 + now / 1000, now, &at);
+  CHECK(out == 8 && at >= 1100); /* once on each interface, made when there was room */
+  rnc_node_free(n);
+  rnc_identity_clear(&id);
+}
 int main(int argc, char **argv) {
   CHECK(argc == 2);
   if (!strcmp(argv[1], "paths"))
@@ -973,6 +1052,10 @@ int main(int argc, char **argv) {
     hops_to();
   else if (!strcmp(argv[1], "announce_hop_limit"))
     announce_hop_limit();
+  else if (!strcmp(argv[1], "announce_same_second"))
+    announce_same_second();
+  else if (!strcmp(argv[1], "announce_deferred_full"))
+    announce_deferred_full();
   else if (!strcmp(argv[1], "drops"))
     drops();
   else if (!strcmp(argv[1], "hop_filter"))
