@@ -362,17 +362,19 @@ rnc_mcu_app *rnc_mcu_app_new(const rnc_mcu_platform *platform, const rnc_mcu_con
     /* RNS 1.6: a destination stamp loaded through the console is verified and announced with; the board never searches.
      * A stored stamp that does not fit this identity (a reflash made a new one) is ignored and reported. */
     uint8_t stamp[RNC_NETSTAMP_SIZE], any = 0;
+    int loaded = 0;
     int got = platform->load(platform->context, RNC_MCU_KEY_STAMP, stamp, sizeof(stamp));
     size_t k;
     (void)rnc_node_set_stamp_emission(app->node, 0, app->config.stamp_value > 0 ? app->config.stamp_value : 25.0);
     for (k = 0; got == (int)sizeof(stamp) && k < sizeof(stamp); k++)
       any |= stamp[k];
     if (any) {
-      if (rnc_node_set_destination_stamp(app->node, app->destination, stamp) == RNC_OK)
-        say(app, "destination stamp loaded");
-      else
-        say(app, "destination stamp ignored: it does not meet the required value for this board");
+      loaded = rnc_node_set_destination_stamp(app->node, app->destination, stamp) == RNC_OK;
+      say(app, loaded ? "destination stamp loaded"
+                      : "destination stamp ignored: it does not meet the required value for this board");
     }
+    if (!loaded)
+      say(app, "no destination stamp: Reticulum 1.6.2 nodes will ignore this board");
   }
   app->responder = rnc_responder_new(app->node, MAX_REQUEST, random_adapter, app);
   if (!app->responder ||

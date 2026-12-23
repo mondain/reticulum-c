@@ -17,7 +17,7 @@
 
 typedef struct fake {
   uint8_t identity[64], stamp[14], time[8], wire[8192];
-  int has_identity, has_stamp, has_time;
+  int has_identity, has_stamp, has_time, warned; /* warned: the log said that the board has no stamp */
   size_t wired;
   unsigned seed;
 } fake;
@@ -59,6 +59,11 @@ static int f_load(void *c, const char *k, void *b, size_t n) {
   if (!strcmp(k, RNC_MCU_KEY_TIME) && f->has_time && n >= 8) { memcpy(b, f->time, 8); return 8; }
   return -1;
 }
+static void f_log(void *c, const char *text) {
+  fake *f = c;
+  if (strstr(text, "no destination stamp: Reticulum 1.6.2 nodes will ignore this board"))
+    f->warned++;
+}
 static rnc_mcu_platform platform(fake *f) {
   rnc_mcu_platform p;
   memset(&p, 0, sizeof(p));
@@ -69,6 +74,7 @@ static rnc_mcu_platform platform(fake *f) {
   p.now_ms = f_now;
   p.persist = f_persist;
   p.load = f_load;
+  p.log = f_log;
   return p;
 }
 /* the first announce for `dest` in what the board wrote; 0 when there is none */
@@ -93,6 +99,7 @@ static void boot_and_announce(fake *f, rnc_announce *a, int *found, uint8_t dest
   memset(&cfg, 0, sizeof(cfg));
   cfg.stamp_value = value;
   f->wired = 0;
+  f->warned = 0;
   app = rnc_mcu_app_new(&p, &cfg);
   CHECK(app && rnc_mcu_app_destination(app, dest) == 0);
   rnc_mcu_app_step(app, 1);
@@ -122,6 +129,7 @@ int main(void) {
   /* the first boot creates the identity; an unstamped board announces as before */
   boot_and_announce(&f, &a, &found, dest, 6.0);
   CHECK(f.has_identity && found && !rnc_netstamp_ext_parse(a.app_data, a.app_size, &ext));
+  CHECK(f.warned == 1); /* and says that nodes which require stamps will not hear it */
 
   /* the console now has material to show; a stamp found over it is accepted and stored */
   rnc_mcu_stamp_prepare(&cfg, &p);
@@ -136,7 +144,7 @@ int main(void) {
   /* at the next boot the stamp is verified and the announce carries it, with the link request cost */
   boot_and_announce(&f, &a, &found, dest, 6.0);
   CHECK(found && rnc_netstamp_ext_parse(a.app_data, a.app_size, &ext) == 1 && ext.app_size == 0 && ext.link_cost == 12.5);
-  CHECK(!memcmp(ext.stamp, stamp, 14));
+  CHECK(!memcmp(ext.stamp, stamp, 14) && !f.warned);
   CHECK(rnc_netstamp_valid(material, sizeof(material), ext.stamp, 14, 6.0));
 
   /* a stored stamp that falls short of the required value is ignored: unstamped announces, status "stale" */
@@ -144,6 +152,7 @@ int main(void) {
   {
     rnc_mcu_platform q = platform(&f);
     int fits = rnc_netstamp_valid(material, sizeof(material), stamp, 14, 12.0);
+    CHECK(f.warned == !fits);
     CHECK(found && (fits ? rnc_netstamp_ext_parse(a.app_data, a.app_size, &ext) == 1
                          : !rnc_netstamp_ext_parse(a.app_data, a.app_size, &ext)));
     cfg.stamp_value = 12.0;

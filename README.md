@@ -101,17 +101,36 @@ listen_port = 7778
 
 The optional `--state FILE` selects the checkpoint path. The daemon provides
 TCP/UDP/AutoInterface and serial/KISS/RNode adapters, signed route checkpoints
-and authenticated shared-instance RPC. RNS 1.6.1 RPC uses MessagePack.
+and authenticated shared-instance RPC. RNS 1.6 RPC uses MessagePack.
 SIGHUP reloads configuration; SIGINT/SIGTERM
 stop the daemon. Keep identity, checkpoint and admin paths in a private directory.
 Actual radio and multicast deployment require separate hardware/network checks.
 
-RNS 1.6 network stamps are on by default, as in the reference 1.6.1: the daemon
+RNS 1.6 network stamps are on by default, as in the reference: the daemon
 checks the stamps on announces, path requests and link requests, searches stamps for
 its own destinations on background threads (saved beside the state file), and stamps
-the path requests and link requests it sends. Nothing is enforced unless the
-`[stamps]` section says `enforce_stamps = Yes`; `--exampleconfig` lists every option.
-The tools stamp too, with the reference's values, so they work on a network that enforces:
+the path requests and link requests it sends; `--exampleconfig` lists every option.
+
+**Since RNS 1.6.2 stamps are required by default, and the daemon follows.** It drops announces,
+path requests and link requests that carry no stamp or one below its cost (23.5 for announces). These
+stop getting through a daemon with default settings:
+
+- RNS before 1.6 and reticulum-c before network stamps, which do not stamp;
+- boards without a loaded stamp (`reticulum-c-flash --port DEVICE --stamp`, see [mcu/README.md](mcu/README.md));
+- tools run with `--stamp-value 0` or a value below the required cost.
+
+The first announce an interface drops for this is logged as a warning, and `reticulum-c-ctl status -F`
+counts them. To accept unstamped traffic, put this in the configuration:
+
+```ini
+[stamps]
+enforce_stamps = No
+```
+
+The option works here. In the reference 1.6.2 it has no effect: a reference node of that version always
+enforces. Programs made with the library (`rnc_node_new`) and the boards accept unstamped traffic as before.
+
+The tools stamp, with the reference's values, so they work on a network that enforces:
 
 - **Announces.** A listener (`reticulum-c-cp -l`, `-x -l`, `-sh -l`, `reticulum-c-git`) searches a stamp of
   value 25 on one thread per core and announces once it has it: seconds on a desktop, longer on a small
@@ -119,7 +138,8 @@ The tools stamp too, with the reference's values, so they work on a network that
 - **Path requests.** `cp`, `x`, `sh`, the git tools and `ctl` stamp them at 15.8, which takes milliseconds.
 - **Settings.** `--stamp-value N` (`cp`, `x`, `sh`, `git`, `ctl`) or the environment's `RNC_STAMP_VALUE`
   (also read by `git-remote` and `git-admin`) sets the announce value. 0 turns the tool's announce and path
-  request stamping off. Link request stamps are separate and unaffected.
+  request stamping off. Link request stamps are separate and unaffected: every link request is stamped, at
+  12.5 when the destination announced no cost of its own.
 
 A stamped path request uses the 64 byte form of RNS 1.6; an RNS 1.5.5 transport node forwards it. A
 stamped announce carries 18 more bytes of app data, which software older than 1.6 does not strip.
