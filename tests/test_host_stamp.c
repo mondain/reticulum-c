@@ -1,6 +1,7 @@
 /* The host library stamps link requests on several threads: a stamped key for a cost the single threaded default would
  * need seconds for, a refusal when the trial budget runs out, and the hook the node daemon uses (always stamping). */
 #include <reticulum_c/rnc_host.h>
+#include <reticulum_c/rnc_link.h>
 #include <reticulum_c/rnc_netstamp.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,6 +24,29 @@ static rnc_result rng(void *ctx, uint8_t *p, size_t n) {
   }
   return RNC_OK;
 }
+/* A new host stamps every link request, also to a destination that announced no cost (RNS 1.6.2): at the default 12.5. */
+static void stamps_every_link(rnc_node *node, const rnc_host *host) {
+  rnc_identity peer_id;
+  rnc_packet announce;
+  rnc_announce peer;
+  rnc_link_event e;
+  rnc_link *link = rnc_link_new(rng, NULL);
+  uint8_t material[48];
+  int sent = 0;
+  CHECK(host && link && rnc_identity_generate(&peer_id, rng, NULL) == RNC_OK);
+  CHECK(rnc_announce_create(&peer_id, "stamp.nocost", NULL, 0, 1000, rng, NULL, &announce) == RNC_OK &&
+        rnc_announce_verify(&announce, &peer) == RNC_OK);
+  CHECK(rnc_node_stamp_link(node, link, peer.destination) == RNC_OK && rnc_link_open(link, &peer, 1) == RNC_OK);
+  while (rnc_link_poll(link, &e) == RNC_OK)
+    if (e.type == RNC_LINK_SEND) {
+      memcpy(material, peer.destination, 16);
+      memcpy(material + 16, e.packet.data + 32, 32);
+      CHECK(rnc_netstamp_valid(material, sizeof(material), e.packet.data, 32, 12.5));
+      sent = 1;
+    }
+  CHECK(sent);
+  rnc_link_free(link);
+}
 int main(void) {
   rnc_identity me;
   rnc_node *node;
@@ -34,6 +58,7 @@ int main(void) {
   node = rnc_node_new(&me, 0, rng, NULL);
   host = rnc_host_new(node);
   CHECK(node && host);
+  stamps_every_link(node, host);
   for (i = 0; i < sizeof(material); i++)
     material[i] = (uint8_t)(i * 11 + 5);
   /* a host that stamps with 4 workers: the key meets cost 15 over the material and belongs to its private half */

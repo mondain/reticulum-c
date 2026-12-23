@@ -403,7 +403,8 @@ rnc_result rnc_node_blackhole_merge(rnc_node *node, const void *input,
  * against the cost the ingress interface requires (its own, set below, else destination_cost): a stamp that
  * meets it is removed from the app data kept and delivered, and the destination's announced link request cost
  * is recorded. With enforce_announces, an announce without a sufficient stamp is dropped and counted on its
- * interface; otherwise it is accepted either way, as RNS 1.6.1 does by default. Announces are always passed on
+ * interface; otherwise it is accepted either way, as in RNS 1.6.1. RNS 1.6.2 enforces by default, and so does
+ * reticulum-c-node; a node made with rnc_node_new does not, so that tools and boards see every peer. Announces are always passed on
  * unchanged. enforce_link_requests and pr_cost take effect with link and path request stamps. Defaults: enabled,
  * nothing enforced, destination_cost 23.5, pr_cost 15.8. */
 typedef struct rnc_stamp_policy {

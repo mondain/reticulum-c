@@ -1,6 +1,7 @@
 /* Network stamps on announces as seen by the node (RNS 1.6): verification against the interface's required
  * cost, the announced link request cost, stripping the extension from delivered app data, enforcement. */
 #include <reticulum_c/rnc_link.h>
+#include <reticulum_c/rnc_log.h>
 #include <reticulum_c/rnc_netstamp.h>
 #include <reticulum_c/rnc_node.h>
 #include <stdio.h>
@@ -94,7 +95,14 @@ static void valid_stamp(void) {
   CHECK(rnc_node_recall_link_cost(n, p.destination, &link) == RNC_OK && link == 12.5);
   rnc_node_free(n);
 }
-/* With enforcement on, an announce without a sufficient stamp is dropped and counted on its interface. */
+/* With enforcement on, an announce without a sufficient stamp is dropped and counted on its interface, and the first
+ * one on an interface is worth a warning. */
+static unsigned warnings;
+static void count_warnings(void *context, int level, const char *module, const char *text) {
+  (void)context;
+  (void)module;
+  warnings += level == RNC_LOG_WARNING && strstr(text, "without a sufficient stamp") && strstr(text, "enforce_stamps");
+}
 static void enforced(void) {
   rnc_node *n = transport_node();
   rnc_identity a = fresh(), b = fresh(), c = fresh();
@@ -109,8 +117,12 @@ static void enforced(void) {
   none = announce(&a, "stamp.none", NULL, UNSTAMPED, 0, 0, 1000);
   weak = announce(&b, "stamp.weak2", NULL, WEAK, 8.0, 12.5, 1000);
   good = announce(&c, "stamp.good", NULL, VALID, 8.0, 12.5, 1000);
-  CHECK(rnc_node_input(n, 1, &none, 1000, 1) == RNC_OK && !learned(n, &none));
-  CHECK(rnc_node_input(n, 1, &weak, 1000, 2) == RNC_OK && !learned(n, &weak));
+  warnings = 0;
+  rnc_log_set_handler(count_warnings, NULL);
+  CHECK(rnc_node_input(n, 1, &none, 1000, 1) == RNC_OK && !learned(n, &none) && warnings == 1);
+  CHECK(rnc_node_input(n, 1, &weak, 1000, 2) == RNC_OK && !learned(n, &weak) && warnings == 1);
+  CHECK(rnc_node_input(n, 2, &none, 1000, 2) == RNC_OK && !learned(n, &none) && warnings == 2);
+  rnc_log_set_handler(NULL, NULL);
   CHECK(rnc_node_interface_filtered(n, 1, &filtered) == RNC_OK && filtered == 2);
   CHECK(rnc_node_input(n, 1, &good, 1000, 3) == RNC_OK && learned(n, &good));
   /* nothing was passed on for the dropped ones */

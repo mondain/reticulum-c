@@ -75,6 +75,7 @@ typedef struct node_interface {
   rnc_tunnel_peer peer;
   double dst_cost, pr_cost; /* required stamp costs; negative means the node's policy */
   uint64_t filtered_announces, filtered_requests;
+  int stamp_warned; /* an announce without a sufficient stamp was logged as a warning */
   unsigned hop_limit; /* this interface's hop_limiter; 0: none */
 } node_interface;
 typedef struct node_known {
@@ -534,6 +535,7 @@ rnc_result rnc_node_add_interface(rnc_node *n, uint32_t id, uint32_t bitrate) {
       n->interfaces[i].ic_active = n->interfaces[i].pr_active = 0;
       n->interfaces[i].dst_cost = n->interfaces[i].pr_cost = -1.0;
       n->interfaces[i].filtered_announces = n->interfaces[i].filtered_requests = 0;
+      n->interfaces[i].stamp_warned = 0;
       n->interfaces[i].has_tunnel = 0;
       n->interfaces[i].tunnel_sent = n->interfaces[i].synthesis_received = 0;
       n->interfaces[i].plain_synthesis = n->interfaces[i].has_reply_hash = 0;
@@ -2009,6 +2011,25 @@ rnc_result rnc_node_required_only(rnc_node *n, int on) {
   n->required_only = on != 0;
   return RNC_OK;
 }
+/* Enforcement drops an announce. Whoever runs an older peer sees only that it never appears, so the first one on an
+ * interface is a warning that names the option; the rest would fill the log. */
+static rnc_result announce_unstamped(rnc_node *n, uint32_t ingress, const rnc_packet *p) {
+  node_interface *in = interface(n, ingress);
+  char label[33];
+  (void)rnc_hex_label(p->destination, 16, label);
+  if (in && !in->stamp_warned)
+    rnc_logf(RNC_LOG_WARNING, "node", "dropped the announce of %s on interface %u: it came without a sufficient stamp. "
+             "enforce_stamps = No accepts such announces. Further ones on this interface are logged at debug level",
+             label, ingress);
+  else
+    rnc_logf(RNC_LOG_DEBUG, "node", "dropped the announce of %s on interface %u: no sufficient stamp", label, ingress);
+  if (in) {
+    in->stamp_warned = 1;
+    in->filtered_announces++;
+  }
+  n->input_class = RNC_INPUT_FILTERED;
+  return RNC_OK;
+}
 static rnc_result announced(rnc_node *n, uint32_t ingress, rnc_packet *p,
                             uint64_t unix_seconds, uint64_t now) {
   rnc_announce a;
@@ -2035,24 +2056,14 @@ static rnc_result announced(rnc_node *n, uint32_t ingress, rnc_packet *p,
       return RNC_OK;
     }
   }
-  if (n->stamps.enabled && n->stamps.enforce_announces && !announce_stamp_prefilter(n, interface(n, ingress), p)) {
-    node_interface *in = interface(n, ingress);
-    if (in)
-      in->filtered_announces++;
-    n->input_class = RNC_INPUT_FILTERED;
-    return RNC_OK;
-  }
+  if (n->stamps.enabled && n->stamps.enforce_announces && !announce_stamp_prefilter(n, interface(n, ingress), p))
+    return announce_unstamped(n, ingress, p);
   r = rnc_announce_verify(p, &a);
   if (r != RNC_OK)
     return r;
   stamped = announce_stamp_check(n, interface(n, ingress), &a, &link_cost);
-  if (n->stamps.enabled && n->stamps.enforce_announces && !stamped) {
-    node_interface *in = interface(n, ingress);
-    if (in)
-      in->filtered_announces++;
-    n->input_class = RNC_INPUT_FILTERED;
-    return RNC_OK;
-  }
+  if (n->stamps.enabled && n->stamps.enforce_announces && !stamped)
+    return announce_unstamped(n, ingress, p);
   if (rnc_node_is_blackholed(n, a.identity.hash, unix_seconds)) {
     char label[33];
     rnc_logf(RNC_LOG_DEBUG, "node", "dropped announce from blackholed identity %s",

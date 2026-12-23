@@ -35,6 +35,8 @@ CFG
 # With the value "ref" an unmodified reference node does the requiring.
 if [ -n "${RNC_GIT_ENFORCE:-}" ]; then
   printf '[stamps]\nenforce_stamps = Yes\ndestination_cost = 8\npr_cost = 8\n' >> "$D/node/config"
+else
+  printf '[stamps]\nenforce_stamps = No\n' >> "$D/node/config" # these peers announce at once, without a stamp
 fi
 if [ "${RNC_GIT_ENFORCE:-}" = ref ]; then
   sed -i 's/^type = TCPServerInterface/type = TCPServerInterface\nenabled = Yes/' "$D/node/config"
