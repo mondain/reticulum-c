@@ -298,7 +298,7 @@ static void discovery_begin(size_t i, uint64_t now) {
     rnc_logf(RNC_LOG_ERROR, "discovery", "cannot describe %s", f->name);
     return;
   }
-  work = (size_t)RNC_DISCOVERY_STAMP_ROUNDS * RNC_STAMP_ROUND_SIZE;
+  work = RNC_STAMP_WORKBLOCK_SIZE(sizeof(material), RNC_DISCOVERY_STAMP_ROUNDS);
   j->workblock = malloc(work);
   if (!j->workblock ||
       rnc_stamp_workblock(material, 32, RNC_DISCOVERY_STAMP_ROUNDS, j->workblock,

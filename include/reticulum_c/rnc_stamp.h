@@ -7,12 +7,17 @@ extern "C" {
 /* Proof-of-work stamps as LXMF's LXStamper defines them (the reference uses
  * them to rate-limit interface discovery announces). A workblock is the
  * concatenation of HKDF-SHA256 outputs (256 bytes each, salted with
- * SHA256(material || msgpack(round))), and a stamp's value is the number of
+ * SHA256(material || msgpack(round))), or with no rounds the material itself
+ * (RNS 1.6.2 stamps discovery announces so), and a stamp's value is the number of
  * leading zero bits of SHA256(workblock || stamp). */
 #define RNC_STAMP_SIZE 32u
 #define RNC_STAMP_ROUND_SIZE 256u
 #define RNC_STAMP_MAX_ROUNDS 4096u
-/* Needs 256 * rounds bytes of capacity; outputs commit only on success. */
+/* The size of the workblock over `size` bytes of material. */
+#define RNC_STAMP_WORKBLOCK_SIZE(size, rounds) \
+  ((rounds) ? (size_t)(rounds) * RNC_STAMP_ROUND_SIZE : (size_t)(size))
+/* Needs RNC_STAMP_WORKBLOCK_SIZE(size, rounds) bytes of capacity; outputs
+ * commit only on success. */
 rnc_result rnc_stamp_workblock(const void *material, size_t size,
                                unsigned rounds, uint8_t *workblock,
                                size_t capacity, size_t *written);

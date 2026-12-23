@@ -521,7 +521,12 @@ static void reference(const char *python, const char *reference_dir) {
       (void)dup2(fd, STDOUT_FILENO);
     if (devnull >= 0)
       (void)dup2(devnull, STDERR_FILENO);
-    CHECK(!setenv("PYTHONPATH", reference_dir, 1));
+    { /* this program's announces carry no stamp, and the reference enforces them unless oracle_env stops it */
+      const char *old = getenv("PYTHONPATH");
+      char path[4096];
+      CHECK(snprintf(path, sizeof(path), "%s:%s", reference_dir, old ? old : "") < (int)sizeof(path));
+      CHECK(!setenv("RNC_ORACLE_STAMPS", "full", 1) && !setenv("PYTHONPATH", path, 1));
+    }
     execl(python, python, "-c",
           "import RNS,sys,time\n"
           "RNS.Reticulum(configdir=sys.argv[1], loglevel=1)\n"

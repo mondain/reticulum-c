@@ -337,7 +337,7 @@ they are not dependencies of the library or installed SDK. Builds never download
 an oracle automatically. Exact revisions and limitations are in
 [PROVENANCE.md](PROVENANCE.md).
 
-For upstream RNS 1.6.1, prepare its checkout and a Python environment containing
+For upstream RNS 1.6.2, prepare its checkout and a Python environment containing
 cryptography and pyserial 3.5, then:
 
 ```sh

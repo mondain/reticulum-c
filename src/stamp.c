@@ -30,11 +30,16 @@ rnc_result rnc_stamp_workblock(const void *material, size_t size,
   rnc_result r = RNC_OK;
   if (written)
     *written = 0;
-  if (!material || !size || size > 4096 || !rounds ||
-      rounds > RNC_STAMP_MAX_ROUNDS || !workblock || !written)
+  if (!material || !size || size > 4096 || rounds > RNC_STAMP_MAX_ROUNDS ||
+      !workblock || !written)
     return RNC_INVALID;
-  if (capacity < (size_t)rounds * RNC_STAMP_ROUND_SIZE)
+  if (capacity < RNC_STAMP_WORKBLOCK_SIZE(size, rounds))
     return RNC_NO_SPACE;
+  if (!rounds) {
+    memcpy(workblock, material, size);
+    *written = size;
+    return RNC_OK;
+  }
   input = malloc(size + 5u);
   if (!input)
     return RNC_NO_SPACE;
@@ -146,18 +151,18 @@ rnc_result rnc_stamp_generate(const void *material, size_t size, unsigned rounds
                               void *random_context, uint64_t max_attempts,
                               uint8_t stamp[RNC_STAMP_SIZE]) {
   uint8_t *block, cursor[RNC_STAMP_SIZE], found[RNC_STAMP_SIZE];
-  size_t block_size;
+  size_t capacity, block_size;
   rnc_result r;
-  if (!material || !size || !rounds || rounds > RNC_STAMP_MAX_ROUNDS ||
+  if (!material || !size || rounds > RNC_STAMP_MAX_ROUNDS ||
       cost > 256 || !random || !stamp)
     return RNC_INVALID;
   if (!max_attempts)
     max_attempts = UINT64_C(1) << 32;
-  block = malloc((size_t)rounds * RNC_STAMP_ROUND_SIZE);
+  capacity = RNC_STAMP_WORKBLOCK_SIZE(size, rounds);
+  block = malloc(capacity);
   if (!block)
     return RNC_NO_SPACE;
-  r = rnc_stamp_workblock(material, size, rounds, block,
-                          (size_t)rounds * RNC_STAMP_ROUND_SIZE, &block_size);
+  r = rnc_stamp_workblock(material, size, rounds, block, capacity, &block_size);
   if (r == RNC_OK)
     r = random(random_context, cursor, sizeof(cursor));
   if (r == RNC_OK) {
@@ -167,7 +172,7 @@ rnc_result rnc_stamp_generate(const void *material, size_t size, unsigned rounds
     else if (r == RNC_AGAIN)
       r = RNC_TIMEOUT;
   }
-  rnc_cleanse(block, (size_t)rounds * RNC_STAMP_ROUND_SIZE);
+  rnc_cleanse(block, capacity);
   free(block);
   return r;
 }
