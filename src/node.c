@@ -2049,9 +2049,9 @@ static void unstamped_log(int *warned, const char *what, const uint8_t destinati
   if (!*warned)
     rnc_logf(RNC_LOG_WARNING, "node", "dropped %s %s on interface %u: it came without a sufficient stamp. "
              "enforce_stamps = No accepts these. Further ones on this interface are logged at debug level",
-             what, label, ingress);
+             what, label, (unsigned)ingress);
   else
-    rnc_logf(RNC_LOG_DEBUG, "node", "dropped %s %s on interface %u: no sufficient stamp", what, label, ingress);
+    rnc_logf(RNC_LOG_DEBUG, "node", "dropped %s %s on interface %u: no sufficient stamp", what, label, (unsigned)ingress);
   *warned = 1;
 }
 static rnc_result announce_unstamped(rnc_node *n, uint32_t ingress, const rnc_packet *p) {
