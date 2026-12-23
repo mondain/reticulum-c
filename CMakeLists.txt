@@ -938,7 +938,8 @@ if(UNIX AND RNC_BUILD_HOST AND RNC_HAVE_OPENSSL)
                     $<TARGET_FILE:reticulum-c-ctl> ${Python3_EXECUTABLE} "${RNC_REFERENCE_DIR}")
                 set_tests_properties(reticulum_weave_daemon_status_rns
                     PROPERTIES LABELS "reticulum_interop;network;pty" TIMEOUT 120)
-                add_test(NAME reticulum_weave_reference COMMAND
+                add_test(NAME reticulum_weave_reference COMMAND ${CMAKE_COMMAND} -E env
+                    "PYTHONPATH=${RNC_REFERENCE_DIR}:${RNC_INTEROP_PYTHONPATH}"
                     $<TARGET_FILE:test_weave> reference ${Python3_EXECUTABLE} "${RNC_REFERENCE_DIR}")
                 set_tests_properties(reticulum_weave_reference
                     PROPERTIES LABELS "reticulum_interop;pty" TIMEOUT 120)

@@ -147,8 +147,23 @@ def load_hashes(path):
             HASHES[k] = v
 
 
+def wait_for_registration(RNS):
+    """Link.request() sends before it lists the request as pending, and an answer that gets there first is dropped by
+    the reference. Our node answers within a millisecond, so about one answer in a hundred was lost: hold it back."""
+    handle = RNS.Link.handle_response
+
+    def handle_when_pending(self, request_id, *args, **kwargs):
+        end = time.time() + 2
+        while time.time() < end and not any(p.request_id == request_id for p in list(self.pending_requests)):
+            time.sleep(0.001)
+        return handle(self, request_id, *args, **kwargs)
+
+    RNS.Link.handle_response = handle_when_pending
+
+
 def fetch(rns_config, identity_file, dest_hex, out_dir, which):
     import RNS
+    wait_for_registration(RNS)
     RNS.Reticulum(rns_config, loglevel=1)
     os.makedirs(out_dir, exist_ok=True)
     dest_hash = bytes.fromhex(dest_hex)
