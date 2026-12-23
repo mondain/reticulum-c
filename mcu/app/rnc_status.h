@@ -56,8 +56,10 @@ typedef struct rnc_status_profile {
 } rnc_status_profile;
 extern const rnc_status_profile rnc_profile_oled;   /* 21 columns x 8 rows (6 x 8 font on 128 x 64) */
 extern const rnc_status_profile rnc_profile_epaper; /* 16 columns x 12 rows (text size 2 on 200 x 200) */
+extern const rnc_status_profile rnc_profile_round;  /* 16 columns x 9 rows (text size 2 inside the 240 px circle) */
 #define RNC_PROFILE_OLED rnc_profile_oled
 #define RNC_PROFILE_EPAPER rnc_profile_epaper
+#define RNC_PROFILE_ROUND rnc_profile_round
 
 /* Lays the status out as text: returns the rows used (at most p.rows); every row is NUL
  * terminated and at most p.cols characters. Fields are packed greedily onto rows; when the

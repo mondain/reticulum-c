@@ -34,6 +34,10 @@ it on, on what settings, is anything arriving), at a glance. Nothing else was as
 - Not the other boards that have screens (T3-S3, Heltec boards); the interface allows
   them later. (Added 2026-11-25: the Heltec WiFi LoRa 32 V3 now shows the same page, on its
   SSD1306 OLED, with RNC_DISPLAY_SSD1306.)
+  (Added 2026-12-04: a XIAO nRF52840 on the Seeed Round
+  Display (GC9A01, 240 x 240, round) shows it too, in 16 columns by 9 rows, with RNC_DISPLAY_GC9A01; no
+  radio can be fitted with it as the pins are wired. See
+  docs/superpowers/specs/2026-12-04-round-display-design.md.)
 - The generic ESP-IDF image is untouched.
 
 ## 4. Anti-goals (a working result that would still be a failure)
