@@ -53,8 +53,10 @@ static void workblock(void) {
   }
   CHECK(rnc_stamp_workblock(material, 32, 3, block, 767, &written) ==
             RNC_NO_SPACE && written == 0);
-  CHECK(rnc_stamp_workblock(material, 32, 0, block, 100, &written) ==
-        RNC_INVALID);
+  /* no rounds: the material is the workblock (RNS 1.6.2) */
+  CHECK(rnc_stamp_workblock(material, 32, 0, block, 32, &written) == RNC_OK && written == 32 &&
+        !memcmp(block, material, 32));
+  CHECK(rnc_stamp_workblock(material, 32, 0, block, 31, &written) == RNC_NO_SPACE && written == 0);
   CHECK(rnc_stamp_workblock(NULL, 32, 3, block, 768, &written) == RNC_INVALID);
   free(block);
 }
@@ -90,8 +92,8 @@ static void generation(void) {
   CHECK(stamp[0] == 0xaa && stamp[31] == 0xaa);
   CHECK(rnc_stamp_generate(material, 32, 20, 300, rng, NULL, 10, stamp) ==
         RNC_INVALID);
-  CHECK(rnc_stamp_generate(material, 32, 0, 12, rng, NULL, 10, stamp) ==
-        RNC_INVALID);
+  CHECK(rnc_stamp_generate(material, 32, 0, 12, rng, NULL, 0, stamp) == RNC_OK &&
+        rnc_stamp_valid(material, 32, stamp, 12));
 }
 /* A slice-wise search finds a valid stamp and moves its cursor. */
 static void find(void) {

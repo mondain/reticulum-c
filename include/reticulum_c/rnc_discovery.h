@@ -9,7 +9,10 @@ extern "C" {
  * rnstransport.discovery.interface carries one flags byte, then a MessagePack
  * map with integer keys describing an interface plus a proof-of-work stamp over
  * the map, optionally encrypted to a network identity. */
-#define RNC_DISCOVERY_STAMP_ROUNDS 20u
+/* Stamps are searched over the hash itself since RNS 1.6.2. The older form, over 20 rounds, is still read;
+ * nodes before RNS 1.6.1 read only that one. */
+#define RNC_DISCOVERY_STAMP_ROUNDS 0u
+#define RNC_DISCOVERY_STAMP_ROUNDS_LEGACY 20u
 #define RNC_DISCOVERY_DEFAULT_STAMP_VALUE 16u
 #define RNC_DISCOVERY_FLAG_SIGNED 0x01u
 #define RNC_DISCOVERY_FLAG_ENCRYPTED 0x02u
@@ -82,7 +85,7 @@ rnc_result rnc_discovery_endpoint_hash(const rnc_discovery_info *info,
                                        uint8_t hash[32]);
 /* 1 when the announce names the reference implementation ("RNS") at RNC_DISCOVERY_AUTOCONNECT_MIN_VERSION or later,
  * which is what the reference auto-connects to unless told to accept unverified implementations. */
-#define RNC_DISCOVERY_AUTOCONNECT_MIN_VERSION "1.5.7"
+#define RNC_DISCOVERY_AUTOCONNECT_MIN_VERSION "1.6.1"
 int rnc_discovery_autoconnect_verified(const rnc_discovery_info *info);
 /* ---- discovered interface records ---- */
 #define RNC_DISCOVERY_THRESHOLD_UNKNOWN (24u * 60u * 60u)

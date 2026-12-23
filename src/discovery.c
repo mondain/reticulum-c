@@ -476,10 +476,10 @@ rnc_result rnc_discovery_parse(const uint8_t *app_data, size_t size,
   uint8_t *workblock;
   const uint8_t *body;
   size_t body_size, packed_size, work_size;
-  unsigned got;
+  unsigned got = 0, form;
   rnc_discovery_info decoded;
   rnc_result r;
-  int valid;
+  int valid = 0;
   if (!app_data || !info || !stamp || !value || size <= RNC_STAMP_SIZE + 1u ||
       size > RNC_DISCOVERY_PAYLOAD_MAX)
     return RNC_PROTOCOL;
@@ -498,20 +498,22 @@ rnc_result rnc_discovery_parse(const uint8_t *app_data, size_t size,
   packed_size = body_size - RNC_STAMP_SIZE;
   if (rnc_hash(body, packed_size, infohash) != RNC_OK)
     return RNC_CRYPTO;
-  work_size = (size_t)RNC_DISCOVERY_STAMP_ROUNDS * RNC_STAMP_ROUND_SIZE;
-  workblock = malloc(work_size);
-  if (!workblock)
-    return RNC_NO_SPACE;
-  r = rnc_stamp_workblock(infohash, 32, RNC_DISCOVERY_STAMP_ROUNDS, workblock,
-                          work_size, &work_size);
-  if (r != RNC_OK) {
+  /* the present form first, then the one before RNS 1.6.2, as the reference does */
+  for (form = 0; form < 2u && !valid; form++) {
+    const unsigned rounds = form ? RNC_DISCOVERY_STAMP_ROUNDS_LEGACY : RNC_DISCOVERY_STAMP_ROUNDS;
+    work_size = RNC_STAMP_WORKBLOCK_SIZE(32, rounds);
+    workblock = malloc(work_size);
+    if (!workblock)
+      return RNC_NO_SPACE;
+    r = rnc_stamp_workblock(infohash, 32, rounds, workblock, work_size, &work_size);
+    if (r != RNC_OK) {
+      free(workblock);
+      return r;
+    }
+    got = rnc_stamp_value(workblock, work_size, body + packed_size);
+    valid = rnc_stamp_valid(workblock, work_size, body + packed_size, required_value);
     free(workblock);
-    return r;
   }
-  got = rnc_stamp_value(workblock, work_size, body + packed_size);
-  valid = rnc_stamp_valid(workblock, work_size, body + packed_size,
-                          required_value);
-  free(workblock);
   if (!valid || got < required_value)
     return RNC_AUTH;
   r = decode_info(body, packed_size, &decoded);
@@ -1137,7 +1139,7 @@ int rnc_discovery_autoconnect_verified(const rnc_discovery_info *info) {
   (void)version_parts(RNC_DISCOVERY_AUTOCONNECT_MIN_VERSION, need);
   for (i = 0; i < 3u; ++i) {
     if (i == got)
-      return 0; /* "1.5" comes before "1.5.7" */
+      return 0; /* "1.6" comes before "1.6.1" */
     if (have[i] != need[i])
       return have[i] > need[i];
   }

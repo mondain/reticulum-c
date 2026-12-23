@@ -120,6 +120,14 @@ static void parsing(void) {
         got.latitude == 48.8584 && got.longitude == 2.2945 &&
         got.height == 35.0 && !strcmp(got.reachable_on, "example.org") &&
         got.has_port && got.port == 4242 && !got.has_operator);
+  /* the stamp of RNS 1.6.2, over the hash itself; the vectors above and below carry the older form */
+  n = app_data(vec_backbone_packed, vec_backbone_stamp_162, data);
+  CHECK(rnc_discovery_parse(data, n, 10, NULL, &got, stamp, &value) == RNC_OK && value == 11 &&
+        !strcmp(got.name, "My Backbone"));
+  CHECK(rnc_discovery_parse(data, n, 30, NULL, &got, stamp, &value) == RNC_AUTH);
+  data[n - 1] ^= 0xff; /* valid in neither form */
+  CHECK(rnc_discovery_parse(data, n, 10, NULL, &got, stamp, &value) == RNC_AUTH);
+  n = app_data(vec_backbone_packed, vec_backbone_stamp, data);
   /* a higher requirement than the stamp meets */
   CHECK(rnc_discovery_parse(data, n, 30, NULL, &got, stamp, &value) == RNC_AUTH);
   n = app_data(vec_rnode_packed, vec_rnode_stamp, data);
@@ -143,7 +151,7 @@ static void parsing(void) {
 }
 /* the reference's encrypted form, and our own in both forms */
 static void encryption(void) {
-  uint8_t key[64], data[RNC_DISCOVERY_PAYLOAD_MAX], stamp[32], token[512];
+  uint8_t key[64], data[RNC_DISCOVERY_PAYLOAD_MAX], stamp[32], token[512], hash[32];
   rnc_identity network, public_only;
   rnc_discovery_info info, got;
   size_t i, n, tn;
@@ -170,6 +178,8 @@ static void encryption(void) {
   CHECK(data[0] == 0 && rnc_discovery_parse(data, n, 10, NULL, &got, stamp,
                                             &value) == RNC_OK);
   CHECK(value >= 10 && !strcmp(got.reachable_on, "example.org"));
+  CHECK(rnc_hash(data + 1, n - 1 - RNC_STAMP_SIZE, hash) == RNC_OK && /* what we send is the 1.6.2 form */
+        rnc_stamp_valid(hash, 32, data + n - RNC_STAMP_SIZE, 10));
   CHECK(rnc_discovery_announce_data(&info, 10, &network, rng, NULL, data,
                                     sizeof(data), &n) == RNC_OK);
   CHECK(data[0] == RNC_DISCOVERY_FLAG_ENCRYPTED);
@@ -329,10 +339,10 @@ static void sealing(void) {
   backbone_info(&info);
   CHECK(rnc_discovery_pack(&info, packed, sizeof(packed), &n) == RNC_OK);
   CHECK(rnc_discovery_stamp_material(packed, n, material) == RNC_OK);
-  block = malloc(256u * RNC_DISCOVERY_STAMP_ROUNDS);
+  block = malloc(RNC_STAMP_WORKBLOCK_SIZE(32, RNC_DISCOVERY_STAMP_ROUNDS));
   CHECK(block);
   CHECK(rnc_stamp_workblock(material, 32, RNC_DISCOVERY_STAMP_ROUNDS, block,
-                            256u * RNC_DISCOVERY_STAMP_ROUNDS, &work) == RNC_OK);
+                            RNC_STAMP_WORKBLOCK_SIZE(32, RNC_DISCOVERY_STAMP_ROUNDS), &work) == RNC_OK);
   do
     r = rnc_stamp_find(block, work, 10, cursor, 500, stamp);
   while (r == RNC_AGAIN);
@@ -346,7 +356,7 @@ static void sealing(void) {
                            &written) == RNC_NO_SPACE && written == 0);
 }
 /* What is connected to without autoconnect_unverified_implementations: the reference implementation, at the version
- * it asks for (RNS.Discovery AUTOCONNECT_IMPLS and AUTOCONNECT_MIN_V in 1.6.1). */
+ * it asks for (RNS.Discovery AUTOCONNECT_IMPLS and AUTOCONNECT_MIN_V in 1.6.2). */
 static int verified(const char *implementation, const char *version) {
   rnc_discovery_info i;
   fill_common(&i, "BackboneInterface", "x");
@@ -356,9 +366,9 @@ static int verified(const char *implementation, const char *version) {
   return rnc_discovery_autoconnect_verified(&i);
 }
 static void autoconnect_version(void) {
-  CHECK(!verified("RNS", "1.5.2") && !verified("RNS", "1.5.6") && !verified("RNS", "1.4.9"));
-  CHECK(verified("RNS", "1.5.7") && verified("RNS", "1.6.1") && verified("RNS", "1.10") && verified("RNS", "2"));
-  CHECK(verified("RNS", " 1.6.1") && verified("RNS", "1.5.7rc1") && !verified("RNS", "1.5"));
+  CHECK(!verified("RNS", "1.5.7") && !verified("RNS", "1.6.0") && !verified("RNS", "1.4.9"));
+  CHECK(verified("RNS", "1.6.1") && verified("RNS", "1.6.2") && verified("RNS", "1.10") && verified("RNS", "2"));
+  CHECK(verified("RNS", " 1.6.1") && verified("RNS", "1.6.1rc1") && !verified("RNS", "1.6"));
   CHECK(!verified("RNS", "") && !verified("RNS", "x") && !verified("reticulum-c", "9.0") && !verified("", "9.0"));
 }
 int main(int argc, char **argv) {
