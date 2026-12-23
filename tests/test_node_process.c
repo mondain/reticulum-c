@@ -356,15 +356,21 @@ static unsigned unused_port(void) {
   CHECK(!"no unused port");
   return 0;
 }
-/* The PYTHONPATH of an oracle process that announces: the reference checkout first, then what the test environment
- * already carries, which is where tests/oracle_env comes from (cheap stamps for the oracle, see its sitecustomize.py).
- * Processes whose stamps matter to the daemon (it validates them against its required cost) keep the plain path. */
-static int set_announcer_path(const char *reference) {
+/* The environment of an oracle process: the reference checkout first, then what the test environment already carries,
+ * which is where tests/oracle_env comes from, and how that is to treat stamps (RNC_ORACLE_STAMPS, see its
+ * sitecustomize.py): "cheap" for one that announces and must not search for long, "full" for one whose stamps the
+ * daemon validates against its required cost, "default" for the reference exactly as it is. */
+static int set_oracle_path(const char *reference, const char *stamps) {
   const char *old = getenv("PYTHONPATH");
   char path[4096];
   if (snprintf(path, sizeof(path), "%s%s%s", reference, old && *old ? ":" : "", old ? old : "") >= (int)sizeof(path))
     return -1;
-  return setenv("PYTHONPATH", path, 1);
+  return setenv("RNC_ORACLE_STAMPS", stamps, 1) || setenv("PYTHONPATH", path, 1);
+}
+static int set_announcer_path(const char *reference) { return set_oracle_path(reference, "cheap"); }
+/* For the callers that pass a path on: more than the checkout alone means set_announcer_path's. */
+static int set_given_path(const char *pythonpath) {
+  return set_oracle_path(pythonpath, strchr(pythonpath, ':') ? "cheap" : "full");
 }
 static int tcp_connect(unsigned port) {
   struct sockaddr_in addr;
@@ -565,7 +571,7 @@ static void rns_status(const char *python, const char *reference,
     close(fds[0]);
     CHECK(dup2(fds[1], STDOUT_FILENO) >= 0 && dup2(fds[1], STDERR_FILENO) >= 0);
     close(fds[1]);
-    CHECK(!setenv("PYTHONPATH", reference, 1));
+    CHECK(!set_oracle_path(reference, "full"));
     execl(python, python, "-m", "RNS.Utilities.rnstatus", "--config", dir,
           "--json", (char *)NULL);
     _exit(127);
@@ -707,7 +713,7 @@ static void reference_tool(const char *python, const char *reference,
     close(fds[0]);
     CHECK(dup2(fds[1], STDOUT_FILENO) >= 0 && dup2(fds[1], STDERR_FILENO) >= 0);
     close(fds[1]);
-    CHECK(!setenv("PYTHONPATH", reference, 1));
+    CHECK(!set_oracle_path(reference, "full"));
     CHECK(!setenv("PYTHONUNBUFFERED", "1", 1)); /* so that a tool that hangs has shown how far it got */
     execv(python, argv);
     _exit(127);
@@ -1759,7 +1765,7 @@ static void live_spawn_argv(live_proc *p, const char *pythonpath, char *const ar
   if (!p->pid) {
     CHECK(dup2(to[0], STDIN_FILENO) >= 0 && dup2(from[1], STDOUT_FILENO) >= 0 && dup2(from[1], STDERR_FILENO) >= 0);
     close(to[0]); close(to[1]); close(from[0]); close(from[1]);
-    CHECK(!setenv("PYTHONPATH", pythonpath, 1));
+    CHECK(!set_given_path(pythonpath));
     execv(argv[0], argv);
     _exit(127);
   }
@@ -2312,7 +2318,7 @@ static void capture_run(char *const argv[], const char *pythonpath, char *out, s
     CHECK(null >= 0 && dup2(pipefd[1], STDOUT_FILENO) >= 0 && dup2(null, STDERR_FILENO) >= 0);
     close(pipefd[1]);
     if (pythonpath)
-      CHECK(!setenv("PYTHONPATH", pythonpath, 1));
+      CHECK(!set_given_path(pythonpath));
     execv(argv[0], argv);
     _exit(127);
   }
@@ -3289,7 +3295,7 @@ static pid_t start_rnsd(const char *python, const char *reference,
       (void)dup2(devnull, STDOUT_FILENO);
       (void)dup2(devnull, STDERR_FILENO);
     }
-    CHECK(!setenv("PYTHONPATH", reference, 1));
+    CHECK(!set_given_path(reference));
     execl(python, python, "-m", "RNS.Utilities.rnsd", "--config", config_dir,
           (char *)NULL);
     _exit(127);
@@ -5290,6 +5296,99 @@ static int enforcing_reference_path(const char *exe, const char *python, const c
   stop(daemon, fd);
   live_end(&node);
   return got;
+}
+/* A link to a destination of an enforcing reference: opened when the initiator's key is a stamp of the cost the
+ * destination announced, refused when it is not. */
+static int cheap_request_stamp(void *context, const uint8_t material[32], uint8_t stamp[14]) {
+  return rnc_netstamp_find(material, 32, 8.0, mgmt_rng, context, 0, stamp, NULL) == RNC_OK;
+}
+static int link_opens(unsigned port, const uint8_t destination[16], int stamped, unsigned seconds) {
+  mgmt_client c = {0};
+  rnc_host_config tcp = {0};
+  rnc_stamp_policy policy;
+  rnc_route route;
+  uint8_t address[16];
+  uint64_t now = 1000, opened = 0;
+  int active = 0;
+  c.seed = 77;
+  CHECK(rnc_identity_generate(&c.id, mgmt_rng, &c.seed) == RNC_OK);
+  c.node = rnc_node_new(&c.id, 0, mgmt_rng, &c.seed);
+  c.host = c.node ? rnc_host_new(c.node) : NULL;
+  CHECK(c.host && rnc_node_stamp_policy(c.node, &policy) == RNC_OK);
+  policy.destination_cost = 8.0; /* so that the announced link cost is recorded */
+  CHECK(rnc_node_set_stamp_policy(c.node, &policy) == RNC_OK);
+  CHECK(rnc_node_set_stamp_provider(c.node, cheap_request_stamp, &c.seed) == RNC_OK);
+  tcp.kind = RNC_HOST_TCP_CONNECT;
+  tcp.address = "127.0.0.1";
+  tcp.port = (uint16_t)port;
+  CHECK(rnc_host_add(c.host, 1, &tcp) == RNC_OK);
+  while (!active && now < (opened ? opened + seconds * 1000u : 31000u)) {
+    rnc_host_event he;
+    rnc_link_event le;
+    now += 10;
+    CHECK(rnc_host_step(c.host, 10, (uint64_t)time(NULL), now) == RNC_OK);
+    if (!c.link && now % 500 == 0)
+      (void)rnc_node_request_path(c.node, destination, now);
+    if (!c.link && rnc_node_lookup(c.node, destination, now, &route) == RNC_OK) {
+      double cost = 0;
+      CHECK(rnc_node_recall_link_cost(c.node, destination, &cost) == RNC_OK && cost == 12.5);
+      c.link = rnc_link_new(mgmt_rng, &c.seed);
+      CHECK(c.link && (!stamped || rnc_node_stamp_link(c.node, c.link, destination) == RNC_OK));
+      CHECK(rnc_link_open(c.link, &route.announce, now) == RNC_OK);
+      CHECK(rnc_link_address(c.link, address) == RNC_OK);
+      CHECK(rnc_node_bind_link_on(c.node, address, route.interface_id) == RNC_OK);
+      opened = now;
+    }
+    while (rnc_host_poll(c.host, &he) == RNC_OK)
+      if (he.type == RNC_HOST_NODE && he.node.type == RNC_NODE_LOCAL && c.link)
+        CHECK(rnc_link_input(c.link, &he.node.packet, now) == RNC_OK);
+    if (!c.link)
+      continue;
+    CHECK(rnc_link_tick(c.link, now) == RNC_OK);
+    while (rnc_link_poll(c.link, &le) == RNC_OK)
+      if (le.type == RNC_LINK_SEND)
+        CHECK(rnc_node_send(c.node, &le.packet, (uint64_t)time(NULL), now) == RNC_OK);
+    active = rnc_link_is_active(c.link);
+  }
+  CHECK(opened); /* a path was found either way: only the link is in question */
+  rnc_link_free(c.link);
+  rnc_host_free(c.host);
+  rnc_node_free(c.node);
+  return active;
+}
+static void links_enforcing_reference(const char *reference, const char *python) {
+  static const char *owner =
+      "import RNS, sys\n"
+      "r = RNS.Reticulum(configdir=sys.argv[1], loglevel=0)\n"
+      "d = RNS.Destination(RNS.Identity(), RNS.Destination.IN, RNS.Destination.SINGLE, 'links', 'enforced')\n"
+      "d.announce()\n"
+      "print('HASH', d.hash.hex(), flush=True)\n"
+      "sys.stdin.read()\n";
+  char dir[] = "/tmp/rnc-links-enf-XXXXXX", cfg[256], text[1024], line[512];
+  uint8_t destination[16];
+  unsigned port = unused_port(), byte;
+  size_t k;
+  live_proc peer;
+  CHECK(mkdtemp(dir) && snprintf(cfg, sizeof(cfg), "%s/config", dir) > 0);
+  CHECK(snprintf(text, sizeof(text),
+                 "[reticulum]\nenable_transport = No\nshare_instance = No\n[stamps]\nenforce_stamps = Yes\n"
+                 "destination_value = 8\npr_cost = 8\n[interfaces]\n[[Server]]\ntype = TCPServerInterface\n"
+                 "enabled = Yes\nlisten_ip = 127.0.0.1\nlisten_port = %u\n", port) > 0);
+  config_file(cfg, text);
+  live_spawn(&peer, python, reference, owner, dir);
+  CHECK(live_expect(&peer, "HASH ", 20000, line, sizeof(line)));
+  for (k = 0; k < 16; ++k) {
+    CHECK(sscanf(line + 5 + 2 * k, "%2x", &byte) == 1);
+    destination[k] = (uint8_t)byte;
+  }
+  CHECK(link_opens(port, destination, 1, 15));
+  CHECK(!link_opens(port, destination, 0, 5));
+  kill(peer.pid, SIGKILL);
+  CHECK(reap(peer.pid, NULL) == peer.pid);
+  close(peer.in);
+  close(peer.out);
+  remove_tree(dir);
+  puts("links to an enforcing reference destination passed");
 }
 static void stamps_reference(const char *exe, const char *reference, const char *python) {
   char base[] = "/tmp/rnc-stamps-XXXXXX";
@@ -7861,7 +7960,7 @@ static void i2p_reference_run(const char *exe, const char *fake,
     CHECK(dup2(fds[1], STDOUT_FILENO) >= 0 && dup2(fds[1], STDERR_FILENO) >= 0);
     close(fds[1]);
     CHECK(snprintf(sam, sizeof(sam), "127.0.0.1:%u", port) > 0);
-    CHECK(!setenv("PYTHONPATH", reference, 1));
+    CHECK(!set_oracle_path(reference, "full"));
     CHECK(!setenv("I2P_SAM_ADDRESS", sam, 1));
     execl(python, python, "-c", reference_tunnel_peer, rdir, "announce", "150",
           (char *)NULL);
@@ -8033,7 +8132,7 @@ static void traffic_stats(const char *exe, const char *ctl, const char *cp, cons
       close(fds[0]);
       CHECK(dup2(fds[1], STDOUT_FILENO) >= 0 && dup2(fds[1], STDERR_FILENO) >= 0);
       close(fds[1]);
-      CHECK(!setenv("PYTHONPATH", reference, 1));
+      CHECK(!set_oracle_path(reference, "full"));
       execl(python, python, "-m", "RNS.Utilities.rnstatus", "--config", rdir, "-F", "-l", "-t", (char *)NULL);
       _exit(127);
     }
@@ -8861,6 +8960,8 @@ int main(int argc, char **argv) {
     blackhole(argv[1]);
   else if (!strcmp(argv[2], "shared"))
     shared(argv[1], NULL, NULL);
+  else if (!strcmp(argv[2], "links_enforcing_ref") && argc == 5)
+    links_enforcing_reference(argv[3], argv[4]);
   else if (!strcmp(argv[2], "stamps_ref") && argc == 5)
     stamps_reference(argv[1], argv[3], argv[4]);
   else if (!strcmp(argv[2], "stamps_enforcing_ref") && argc == 5)

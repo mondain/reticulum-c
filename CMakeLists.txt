@@ -45,8 +45,8 @@ if(RNC_PROFILE STREQUAL "mcu")
     set(RNC_HOST_DEFAULT OFF)
 endif()
 option(RNC_BUILD_EXAMPLES "Build the generic POSIX C text peer" ${RNC_HOST_DEFAULT})
-option(RNC_INTEROP_TESTS "Run against a pinned external RNS 1.6.1 checkout" OFF)
-set(RNC_REFERENCE_DIR "" CACHE PATH "Pinned RNS 1.6.1 reference checkout")
+option(RNC_INTEROP_TESTS "Run against a pinned external RNS 1.6.2 checkout" OFF)
+set(RNC_REFERENCE_DIR "" CACHE PATH "Pinned RNS 1.6.2 reference checkout")
 set(RNC_INTEROP_PYTHONPATH "" CACHE STRING "Extra Python module paths for the external oracle")
 # bz2 is off by default with the mcu profile (no decompression buffers, no libbz2).
 set(RNC_COMPRESSION_DEFAULT ON)
@@ -752,6 +752,12 @@ if(UNIX AND RNC_BUILD_HOST AND RNC_HAVE_OPENSSL)
                     "${RNC_REFERENCE_DIR}" ${Python3_EXECUTABLE})
                 set_tests_properties(reticulum_node_process_stamps_enforcing_rns
                     PROPERTIES LABELS "reticulum_interop;network" TIMEOUT 240)
+                add_test(NAME reticulum_node_process_links_enforcing_rns COMMAND ${CMAKE_COMMAND} -E env
+                    "PYTHONPATH=${RNC_REFERENCE_DIR}:${RNC_INTEROP_PYTHONPATH}"
+                    $<TARGET_FILE:test_node_process> $<TARGET_FILE:reticulum-c-node> links_enforcing_ref
+                    "${RNC_REFERENCE_DIR}" ${Python3_EXECUTABLE})
+                set_tests_properties(reticulum_node_process_links_enforcing_rns
+                    PROPERTIES LABELS "reticulum_interop;network" TIMEOUT 120)
                 add_test(NAME reticulum_node_process_live_rns COMMAND ${CMAKE_COMMAND} -E env
                     "PYTHONPATH=${RNC_REFERENCE_DIR}:${RNC_INTEROP_PYTHONPATH}"
                     $<TARGET_FILE:test_node_process> $<TARGET_FILE:reticulum-c-node> live_ref
