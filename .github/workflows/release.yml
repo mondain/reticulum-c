@@ -182,14 +182,31 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cat > notes.md <<'NOTES'
-          ## New in v0.9.2
+          ## New in v0.10.0
 
-          Small corrections to the Linux programs. The firmware behaves as in v0.9.1.
+          Follows RNS 1.6.2. **`reticulum-c-node` now accepts less by default: read the upgrade notes before updating a running node.**
 
-          - **Interface discovery announces carry the release version.** They said "0.2" in every release before this one.
-          - **Auto-connect asks for RNS 1.5.7 or later**, as the reference 1.6.1 does (it accepted 1.5.2). `autoconnect_unverified_implementations` still accepts any.
-          - **`static_transport_identity` is accepted** under `[reticulum]`; configurations with it were refused. It changes nothing: the stored transport identity is always used.
-          - **`reticulum-c-git` pages show the release version** (they said "1.5.5-c").
+          - **`reticulum-c-node` requires network stamps by default**, as RNS 1.6.2 does. It also stamps every link request it sends.
+          - **Interface discovery works with RNS 1.6.2**, which changed the stamp on those announces. The new form is sent; both are read.
+          - **Auto-connect** (`autoconnect_discovered_interfaces`) connects only to transport nodes, and asks for RNS 1.6.1 or later. `autoconnect_unverified_implementations` lifts only the version rule.
+          - **RNodes are turned off when the node stops.** The radio used to stay on, and RNS then could not configure it.
+          - **`reticulum-c-flash --stamp` works on boards with a USB-UART bridge** (Heltec V3 and similar). It failed to reset them.
+          - **`reticulum-c-ctl id --announce` and the example programs stamp their announces.** The first run takes seconds.
+          - A second announce of a destination within the same second goes out 2.5 seconds later; receivers took it for a replay.
+          - Boards say in their log when they have no stamp.
+
+          ## Upgrading from v0.9.2
+
+          - **These can no longer be reached through `reticulum-c-node`:** RNS before 1.6, boards without a stamp, tools run with `--stamp-value 0`, and your own programs that do not stamp. The log names the first announce and path request dropped on each connection. To accept them as before:
+
+            ```ini
+            [stamps]
+            enforce_stamps = No
+            ```
+
+          - **Give your boards a stamp:** `reticulum-c-flash --port DEVICE --stamp`, or the browser installer. RNS 1.6.2 nodes refuse a board without one, whatever your own node accepts. The ESP-IDF example has no way to load one yet.
+          - **RNS 1.6.0 and older and reticulum-c 0.9.2 and older no longer list interfaces that this version announces.**
+          - The shared library's ABI number is still 4. Programs made with the library still accept unstamped traffic themselves.
 
           ## Upgrading from v0.9.1
 
@@ -235,7 +252,7 @@ jobs:
 
           **Wi-Fi (ESP32 and ESP32-S3 archives).** Unprovisioned images start in serial mode and contain no Wi-Fi credentials; updates that preserve settings retain the selected mode. To join a network, provision the board after flashing: run `tools/wifi-config.sh` from the archive (writes the Wi-Fi settings as an NVS image with esptool, no console needed; `--arduino` for the PlatformIO archives, which replaces their NVS partition and so their identity), or send the line `rnc-config` on the serial port within 2 seconds after reset (or press BOOT) and use the `set`/`save`/`reboot` console. The board then connects as a TCP client to a node's TCPServerInterface (same HDLC framing). The TCP link is plaintext and unauthenticated at the transport level and the credentials are stored unencrypted in flash; `MANUAL.md` has the details. The nRF52 archives have no Wi-Fi.
 
-          **LoRa radio (the nine PlatformIO board archives).** Each of those images contains a driver for its board's radio (SX1262 on the Heltec V3, T3-S3, T-Beam Supreme, RAK4631, T114, XIAO nRF52840 Wio-SX1262 and T-Echo; SX1276 on the Heltec V2 and the T-Beam v1.0/1.1) and a Reticulum LoRa interface whose over-the-air format is meant to be compatible with stock RNodes on the same frequency and modem settings (header byte with sequence nibble and split flag, packets above 254 bytes in two frames, private-network sync word, CRC on, explicit header). `lora.mode leaf` makes LoRa the node's only interface; `lora.mode gateway` adds it to the serial or Wi-Fi interface with Reticulum transport on. **The radio is off, and never transmits, until you have set the mode and all of frequency, bandwidth, spreading factor, coding rate and transmit power** (console `set lora.freq 868.1` ... or `tools/wifi-config.sh --lora-mode ...`); no default settings are in any image. **You are responsible for a legal frequency, power and duty cycle** where you use the board; the power setting is the power at the chip's output. The airtime budget defaults to 1% of every hour. Hardware bench testing is short runs on the T-Echo, T-Beam Supreme and XIAO nRF52840 Wio-SX1262, listed with dates under "Bench record" in `MANUAL.md`. Other boards retain build/model coverage; range, sustained load and stock RNode interoperability are unverified. The ESP-IDF archives are generic images without a board selection and have no radio; select a LoRa board in `idf.py menuconfig` and build from source to get one. The Supreme SX1262 target initializes its AXP2101 radio rail. Supreme LR1121 variants and T-Beam v1.2 are not supported.
+          **LoRa radio (the nine PlatformIO board archives).** Each of those images contains a driver for its board's radio (SX1262 on the Heltec V3, T3-S3, T-Beam Supreme, RAK4631, T114, XIAO nRF52840 Wio-SX1262 and T-Echo; SX1276 on the Heltec V2 and the T-Beam v1.0/1.1) and a Reticulum LoRa interface whose over-the-air format is meant to be compatible with stock RNodes on the same frequency and modem settings (header byte with sequence nibble and split flag, packets above 254 bytes in two frames, private-network sync word, CRC on, explicit header). `lora.mode leaf` makes LoRa the node's only interface; `lora.mode gateway` adds it to the serial or Wi-Fi interface with Reticulum transport on. **The radio is off, and never transmits, until you have set the mode and all of frequency, bandwidth, spreading factor, coding rate and transmit power** (console `set lora.freq 868.1` ... or `tools/wifi-config.sh --lora-mode ...`); no default settings are in any image. **You are responsible for a legal frequency, power and duty cycle** where you use the board; the power setting is the power at the chip's output. The airtime budget defaults to 1% of every hour. Hardware bench testing is short runs on the T-Echo, T-Beam Supreme, XIAO nRF52840 Wio-SX1262 and Heltec V3, listed with dates under "Bench record" in `MANUAL.md`. Other boards retain build/model coverage; range, sustained load and stock RNode interoperability are unverified. The ESP-IDF archives are generic images without a board selection and have no radio; select a LoRa board in `idf.py menuconfig` and build from source to get one. The Supreme SX1262 target initializes its AXP2101 radio rail. Supreme LR1121 variants and T-Beam v1.2 are not supported.
 
           | Archive | Board | Build |
           | --- | --- | --- |
