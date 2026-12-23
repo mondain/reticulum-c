@@ -1876,6 +1876,14 @@ static void egress_control(rnc_host *h) {
       f->ec_zero_ticks = 0;
   }
 }
+/* Radio off, then "the host leaves", as the reference does when it exits. A radio left on keeps receiving, and applies
+ * the next host's settings one by one, too slowly for the reference's check. Best effort: the port closes next. */
+static void leave_rnode(host_interface *f) {
+  static const uint8_t leave[] = {0xc0, 0x06, 0x00, 0xc0, 0xc0, 0x0a, 0xff, 0xc0};
+  if (f->status.kind == RNC_HOST_RNODE && f->fd >= 0 && f->rnode_detected &&
+      write(f->fd, leave, sizeof(leave)) != (ssize_t)sizeof(leave))
+    rnc_logf(RNC_LOG_DEBUG, "host", "interface %s: the radio could not be turned off", f->status.name);
+}
 rnc_result rnc_host_remove(rnc_host *h, uint32_t id) {
   host_interface *f;
   size_t i;
@@ -1887,6 +1895,7 @@ rnc_result rnc_host_remove(rnc_host *h, uint32_t id) {
   for (i = 0; i < RNC_HOST_SLOTS; ++i)
     if (h->interfaces[i].used && h->interfaces[i].status.parent_id == id)
       (void)rnc_host_remove(h, h->interfaces[i].status.interface_id);
+  leave_rnode(f);
   disconnect_interface(h, f, 0);
   lookup_abandon(f);
   ble_abandon(f);
