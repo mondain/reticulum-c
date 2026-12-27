@@ -188,22 +188,24 @@ static void load_allowed(const char *path, perm_set sets[P_COUNT]) {
   char *text = NULL, *line, *save = NULL;
   struct stat st;
   size_t n = 0;
-  if (stat(path, &st) || !S_ISREG(st.st_mode))
+  /* one that can be run but not read has no descriptor */
+  int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  if ((fd >= 0 ? fstat(fd, &st) : stat(path, &st)) || !S_ISREG(st.st_mode) || !(text = malloc(65536))) {
+    if (fd >= 0)
+      close(fd);
     return;
-  text = malloc(65536);
-  if (!text)
-    return;
+  }
   if (access(path, X_OK) == 0) {
     char *argv[2] = {(char *)path, NULL};
     (void)rngit_run(NULL, argv, text, 65536, &n);
   } else {
-    FILE *f = fopen(path, "rb");
-    if (f) {
-      n = fread(text, 1, 65535, f);
-      fclose(f);
-    }
+    ssize_t r;
+    while (fd >= 0 && n < 65535 && (r = read(fd, text + n, 65535 - n)) > 0)
+      n += (size_t)r;
     text[n] = 0;
   }
+  if (fd >= 0)
+    close(fd);
   for (line = strtok_r(text, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
     char *t = trim(line);
     if (*t && *t != '#')

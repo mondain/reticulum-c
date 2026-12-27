@@ -317,26 +317,27 @@ static void stats_load(void) {
   reader rd;
   st_free_all();
   snprintf(path, sizeof(path), "%s/stats", G.config_dir);
-  if (stat(path, &sb)) {
+  f = fopen(path, "rb");
+  if (!f && errno == ENOENT) {
     (void)stats_persist();
     return;
   }
+  if (!f || fstat(fileno(f), &sb))
+    goto fail;
   if (sb.st_size <= 0 || (size_t)sb.st_size > ST_FILE_MAX) {
     log_line("Could not read stats file %s: unusable size", path);
+    fclose(f);
     ST.load_failed = 1;
     return;
   }
-  f = fopen(path, "rb");
   raw = malloc((size_t)sb.st_size);
   nodes = (size_t)sb.st_size < 400000u ? (size_t)sb.st_size + 8 : 400000u;
   pool = malloc(nodes * sizeof(val));
-  if (!f || !raw || !pool) {
-    if (f)
-      fclose(f);
+  if (!raw || !pool)
     goto fail;
-  }
   n = fread(raw, 1, (size_t)sb.st_size, f);
   fclose(f);
+  f = NULL;
   rd = (reader){raw, raw + n, pool, 0, nodes};
   if (!parse(&rd, &root, 0) || root.type != V_MAP)
     goto fail;
@@ -369,6 +370,8 @@ static void stats_load(void) {
   return;
 fail:
   log_line("Could not read stats file %s", path);
+  if (f)
+    fclose(f);
   st_free_all();
   ST.load_failed = 1;
   free(raw);

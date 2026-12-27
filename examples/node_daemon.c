@@ -2105,7 +2105,8 @@ static void admin_reply(admin_client *c, rnc_host *host, rnc_node *node,
 static int admin_open(const char *path, struct stat *owned) {
   struct sockaddr_un addr;
   struct stat current;
-  int fd, created = 0;
+  mode_t mask;
+  int fd, created = 0, bound;
   if (!path)
     return -1;
   if (strlen(path) >= sizeof(addr.sun_path)) {
@@ -2119,13 +2120,17 @@ static int admin_open(const char *path, struct stat *owned) {
   addr.sun_family = AF_UNIX;
   strcpy(addr.sun_path, path);
   if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 ||
-      fcntl(fd, F_SETFL, O_NONBLOCK) < 0 ||
-      bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0)
+      fcntl(fd, F_SETFL, O_NONBLOCK) < 0)
+    goto fail;
+  mask = umask(0177); /* the socket is created with mode 0600 */
+  bound = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
+  umask(mask);
+  if (bound < 0)
     goto fail;
   if (lstat(path, owned) < 0)
     goto fail;
   created = 1;
-  if (chmod(path, 0600) < 0 || listen(fd, 4) < 0)
+  if (listen(fd, 4) < 0)
     goto fail;
   return fd;
 fail: {

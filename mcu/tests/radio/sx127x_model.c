@@ -229,7 +229,8 @@ static void write_reg(sx127x_model *m, uint8_t reg, uint8_t v) {
 
 static int spi(void *ctx, const uint8_t *tx, uint8_t *rx, size_t n) {
   sx127x_model *m = ctx;
-  uint8_t reg, i;
+  uint8_t reg;
+  size_t i; /* up to 256 FIFO bytes: one more than a uint8_t counts */
   int write;
   if (n < 2 || n > 257) {
     violate(m, "SPI transfer of %zu bytes", n);

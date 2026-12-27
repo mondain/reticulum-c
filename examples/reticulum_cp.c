@@ -155,6 +155,7 @@ static rnc_result rx_write(void *file, uint64_t offset, const void *data, size_t
  * name.1, name.2 ... that is free (linked, so that two receivers never take the same name). */
 static int place(const incoming *in, char *saved, size_t cap) {
   unsigned counter = 0;
+  int fd, error;
   if (opt.overwrite)
     return snprintf(saved, cap, "%s/%s", opt.saved_dir, in->name) < (int)cap && !rename(in->temp, saved);
   for (; counter <= 100000u; ++counter) {
@@ -167,11 +168,21 @@ static int place(const incoming *in, char *saved, size_t cap) {
     }
     if (errno == EEXIST)
       continue;
-    /* no hard links on this filesystem: take the name if it is free */
-    if (access(saved, F_OK) != 0 && !rename(in->temp, saved))
-      return 1;
-    if (access(saved, F_OK) != 0)
+    /* no hard links on this filesystem: claim the name with an empty file, which fails if it is taken, and
+     * move the received file over it */
+    fd = open(saved, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) {
+      if (errno == EEXIST)
+        continue;
       return 0;
+    }
+    close(fd);
+    if (!rename(in->temp, saved))
+      return 1;
+    error = errno;
+    (void)unlink(saved);
+    errno = error;
+    return 0;
   }
   return 0;
 }
