@@ -457,7 +457,8 @@ static void test_127_model_strictness(void) {
   sim_medium med;
   sx127x_model m;
   const rnc_radio_hal *h;
-  uint8_t cmd[4];
+  uint8_t cmd[4], burst[257], back[257];
+  size_t i;
   sim_medium_init(&med, 1);
   sx127x_model_init(&m, &med, 1);
   h = &m.hal;
@@ -481,6 +482,17 @@ static void test_127_model_strictness(void) {
   m.violations = 0;
   cmd[0] = 0x81; cmd[1] = 0x81;                     /* standby */
   h->spi_transfer(h->context, cmd, NULL, 2);
+  /* the whole 256 byte FIFO in one transfer, written and read back; the pointer wraps to where it was */
+  for (i = 1; i < sizeof(burst); i++)
+    burst[i] = (uint8_t)(i * 7);
+  burst[0] = 0x80;
+  CHECK_EQ(h->spi_transfer(h->context, burst, NULL, sizeof(burst)), 0);
+  memset(burst, 0, sizeof(burst));
+  CHECK_EQ(h->spi_transfer(h->context, burst, back, sizeof(burst)), 0);
+  for (i = 1; i < sizeof(back) && back[i] == (uint8_t)(i * 7); i++)
+    ;
+  CHECK_EQ(i, sizeof(back));
+  CHECK_EQ(m.violations, 0);
   cmd[0] = 0x81; cmd[1] = 0x83;                     /* TX with RegPayloadLength 0 */
   h->spi_transfer(h->context, cmd, NULL, 2);
   CHECK_EQ(m.violations, 1);

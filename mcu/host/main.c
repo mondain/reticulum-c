@@ -242,15 +242,20 @@ static int host_persist(void *context, const char *key, const void *data, size_t
   host *h = context;
   char path[640];
   FILE *f;
+  int fd;
   state_path(h, key, path, sizeof(path));
-  f = fopen(path, "wb");
-  if (!f)
+  /* private from the start: the state holds the identity's keys */
+  fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+  if (fd < 0)
     return -1;
+  if (fchmod(fd, 0600) < 0 || ftruncate(fd, 0) < 0 || !(f = fdopen(fd, "wb"))) {
+    close(fd);
+    return -1;
+  }
   if (fwrite(data, 1, size, f) != size) {
     fclose(f);
     return -1;
   }
-  (void)chmod(path, 0600);
   return fclose(f) == 0 ? 0 : -1;
 }
 static int host_load(void *context, const char *key, void *buffer, size_t capacity) {
