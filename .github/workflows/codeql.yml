@@ -1,0 +1,52 @@
+name: CodeQL
+# Static security analysis. Findings appear as annotations on the pull request and under
+# Security -> Code scanning. The weekly run picks up new queries when the code is unchanged.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '23 5 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  analyze:
+    name: analyze ${{ matrix.language }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The library, the POSIX host, the examples and the portable firmware code (radio
+          # and application), traced through the CMake builds. The board code that needs a
+          # vendor toolchain (mcu/platformio, mcu/esp-idf) is not compiled here.
+          - {language: c-cpp, build-mode: manual}
+          - {language: javascript-typescript, build-mode: none}
+          - {language: python, build-mode: none}
+          - {language: actions, build-mode: none}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Build dependencies
+        if: matrix.language == 'c-cpp'
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build libssl-dev libbz2-dev pkg-config libdbus-1-dev
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+      - name: Build
+        if: matrix.language == 'c-cpp'
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=OFF
+          cmake --build build
+          cmake -S . -B build-mcu -G Ninja -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=OFF -DRNC_PROFILE=mcu
+          cmake --build build-mcu
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: /language:${{ matrix.language }}
