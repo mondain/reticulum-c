@@ -1028,6 +1028,31 @@ if(RNC_SX1302_HAL)
     endif()
 endif()
 
+# SX1301/SX1257 concentrator as an RNode (mcu/sx1301): Linux only, opt-in, needs a Lora-net/lora_gateway checkout
+# whose libloragw is built. See mcu/sx1301/README.md. Its symbols clash with sx1302_hal's: one program per chip.
+set(RNC_SX1301_HAL "" CACHE PATH "Built lora_gateway checkout for reticulum-c-rnode-sx1301")
+if(RNC_SX1301_HAL)
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        message(FATAL_ERROR "RNC_SX1301_HAL: the SX1301 RNode needs Linux (spidev, GPIO character device)")
+    endif()
+    foreach(rnc_lgw_file libloragw/libloragw.a libloragw/inc/config.h)
+        if(NOT EXISTS "${RNC_SX1301_HAL}/${rnc_lgw_file}")
+            message(FATAL_ERROR "RNC_SX1301_HAL: ${RNC_SX1301_HAL}/${rnc_lgw_file} missing; run make -C libloragw")
+        endif()
+    endforeach()
+    file(GLOB RNC_SX1301_RADIO_SRCS ${CMAKE_SOURCE_DIR}/mcu/radio/*.c)
+    if(BUILD_TESTING)
+        # the modem against a libloragw test double: no concentrator needed
+        add_executable(test_sx1301 mcu/sx1301/tests/test_sx1301.c mcu/sx1301/tests/fake_lgw.c
+            mcu/sx1301/rnc_sx1301.c ${RNC_SX1301_RADIO_SRCS})
+        target_include_directories(test_sx1301 PRIVATE mcu/radio mcu/sx1301 ${RNC_SX1301_HAL}/libloragw/inc)
+        target_compile_options(test_sx1301 PRIVATE -Wall -Wextra)
+        target_link_libraries(test_sx1301 PRIVATE m)
+        add_test(NAME reticulum_sx1301_modem COMMAND test_sx1301)
+        set_tests_properties(reticulum_sx1301_modem PROPERTIES LABELS "mcu;sx1301" TIMEOUT 60)
+    endif()
+endif()
+
 # MCU example firmware (mcu/): the portable application and its host build need the
 # mcu profile; the test that runs it against reticulum-c-node builds the firmware in
 # its own build directory, so it is registered from the default build.
