@@ -318,6 +318,11 @@ typedef struct rnc_host_totals {
 rnc_result rnc_host_block_ip(rnc_host *host, const char *address);
 /* The index-th address a listening interface is refusing for flapping; RNC_AGAIN past the last one. */
 rnc_result rnc_host_blocked_ip(const rnc_host *host, uint32_t interface_id, size_t index, char *out, size_t size);
+/* For a TCP_CONNECT interface given by name, right after rnc_host_add() and before the next step: do not connect to
+ * an address of this machine itself (127.0.0.0/8, 0.0.0.0/8, ::1, ::, also mapped to IPv6), whenever the name leads
+ * to one. That counts as a failed attempt with last_errno EACCES. An address in numbers has been used by then, so the
+ * caller checks that itself. RNC_STATE when there is no such interface. */
+rnc_result rnc_host_refuse_local(rnc_host *host, uint32_t interface_id);
 rnc_result rnc_host_get_totals(const rnc_host *host, rnc_host_totals *totals);
 rnc_result rnc_host_status_at(const rnc_host *host, size_t index,
                               rnc_host_status *status);

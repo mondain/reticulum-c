@@ -1520,7 +1520,8 @@ short connections against a daemon) and `reticulum_node_process_status_options_r
   the one not heard for the longest time goes.
 - Automatic connections to discovered interfaces skip every address of this machine itself (127.0.0.0/8, 0.0.0.0/8,
   `::1`, `::`, their IPv4-mapped forms, `localhost`) unless `autoconnect_allow_local` is set; the reference skips
-  127.0.0.1 and 0.0.0.0. A name that the name server resolves to such an address is not recognised.
+  127.0.0.1 and 0.0.0.0. A name is checked each time it is looked up: addresses of this machine are passed over, and
+  when there is no other the connection is not made.
 - Text from others on the terminal. File names in the `rncp` listener's messages, the metadata of a signature
   (`id -V --meta`), discovered interfaces and, on a terminal, a signed message are shown with a question mark in
   place of each control character. Files keep their names, and a message sent to a file or a program is unchanged.

@@ -10,6 +10,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <reticulum_c/rnc_host.h>
@@ -1450,6 +1451,7 @@ static void discovery_listen(const char *exe) {
 static void hex_of(const uint8_t *data, size_t n, char *out);
 static void file_bytes(const char *path, const char *data, size_t n);
 /* puts a record into a daemon's discovery store, as if it had been heard `age` seconds ago */
+static unsigned store_port = 4242; /* of the records stored next */
 static void store_record(const char *store, unsigned serial, const char *name, const char *address, double age,
                          uint32_t heard) {
   rnc_discovery_record r;
@@ -1467,7 +1469,7 @@ static void store_record(const char *store, unsigned serial, const char *name, c
   CHECK(snprintf(r.info.name, sizeof(r.info.name), "%s", name) > 0);
   CHECK(snprintf(r.info.reachable_on, sizeof(r.info.reachable_on), "%s", address) > 0);
   r.info.has_port = 1;
-  r.info.port = 4242;
+  r.info.port = store_port;
   r.value = 8;
   r.hops = 1;
   r.received = r.discovered = r.last_heard = (double)time(NULL) - age;
@@ -1561,6 +1563,54 @@ static void discovery_local(const char *exe) {
   stop(p, fd);
   remove_tree(dir);
   puts("node discovery local address tests passed");
+}
+/* A name that only the resolver knows to be this machine: nothing connects to the service that listens here, and
+ * something does when the operator allows it. Needs such a name ("ip6-localhost" in /etc/hosts on Debian). */
+static void discovery_local_name(const char *exe) {
+  static const char host[] = "ip6-localhost";
+  char dir[] = "/tmp/rnc-node-ln-XXXXXX", cfg[256], key[256], admin[256], state[256], store[300], id[33];
+  struct addrinfo hints = {0}, *found = NULL;
+  struct sockaddr_in6 a = {0};
+  socklen_t size = sizeof(a);
+  int allowed, listener, fd, loopback = 0;
+  pid_t p;
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  if (!getaddrinfo(host, NULL, &hints, &found) && found)
+    loopback = found->ai_family == AF_INET6 &&
+               IN6_IS_ADDR_LOOPBACK(&((const struct sockaddr_in6 *)(const void *)found->ai_addr)->sin6_addr);
+  if (found)
+    freeaddrinfo(found);
+  listener = socket(AF_INET6, SOCK_STREAM, 0);
+  a.sin6_family = AF_INET6;
+  a.sin6_addr = in6addr_loopback;
+  if (!loopback || listener < 0 || bind(listener, (struct sockaddr *)&a, sizeof(a))) {
+    puts("skipped: ip6-localhost is not ::1 here");
+    exit(77);
+  }
+  CHECK(!listen(listener, 4) && !getsockname(listener, (struct sockaddr *)&a, &size));
+  store_port = ntohs(a.sin6_port);
+  CHECK(mkdtemp(dir));
+  CHECK(snprintf(cfg, sizeof(cfg), "%s/config", dir) > 0 && snprintf(key, sizeof(key), "%s/identity", dir) > 0);
+  CHECK(snprintf(admin, sizeof(admin), "%s/admin", dir) > 0 && snprintf(state, sizeof(state), "%s/state", dir) > 0);
+  CHECK(snprintf(store, sizeof(store), "%s.discovery", state) > 0 && !mkdir(store, 0700));
+  store_record(store, 1, "By name", host, 60, 0);
+  for (allowed = 0; allowed < 2; ++allowed) {
+    struct pollfd wait = {listener, POLLIN, 0};
+    char text[500];
+    CHECK(snprintf(text, sizeof(text),
+                   "[reticulum]\nenable_transport = No\nshare_instance = No\ndiscover_interfaces = yes\n"
+                   "autoconnect_discovered_interfaces = 4\nautoconnect_allow_local = %s\n[interfaces]\n[[Server]]\n"
+                   "type = TCPServerInterface\nlisten_ip = 127.0.0.1\nlisten_port = %%u\n", allowed ? "yes" : "no") > 0);
+    write_config(cfg, text, unused_port());
+    p = start_with_state(exe, cfg, key, admin, state, &fd);
+    ready_line(fd, id);
+    CHECK(poll(&wait, 1, allowed ? 10000 : 3000) == allowed);
+    stop(p, fd);
+  }
+  close(listener);
+  remove_tree(dir);
+  puts("node discovery local name tests passed");
 }
 /* After a reload the daemon still knows its configured connections: with remote management on, it held on to the
  * settings of the reload itself, which are gone by then. */
@@ -9557,6 +9607,8 @@ int main(int argc, char **argv) {
     discovery_full(argv[1]);
   else if (!strcmp(argv[2], "disc_local") && argc == 3)
     discovery_local(argv[1]);
+  else if (!strcmp(argv[2], "disc_local_name") && argc == 3)
+    discovery_local_name(argv[1]);
   else if (!strcmp(argv[2], "disc_reload") && argc == 3)
     discovery_reload(argv[1]);
   else if (!strcmp(argv[2], "disc_listen") && argc == 3)

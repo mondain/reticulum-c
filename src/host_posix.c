@@ -389,7 +389,8 @@ typedef struct host_auto_device {
  * finds the other side finished with it frees it. */
 typedef struct host_lookup {
   pthread_mutex_t lock;
-  int done, abandoned, failed, prefer_ipv6;
+  int done, abandoned, prefer_ipv6, skip_local;
+  int failed; /* the errno, 0 for an address */
   uint16_t port;
   struct sockaddr_storage address;
   socklen_t size;
@@ -405,7 +406,7 @@ typedef struct host_interface {
   unsigned adopted_count;
   uint64_t rescan_at;
   /* a TCP target given by name (`address`), looked up again for every connection */
-  int by_name, lookup_ipv6, lookup_reported;
+  int by_name, lookup_ipv6, lookup_reported, refuse_local;
   uint16_t lookup_port;
   host_lookup *lookup;
   int auto_permanent, i2p_tunneled, tunnel_plain;
@@ -809,10 +810,25 @@ int rnc_host_device_address(const char *device, int broadcast, int prefer_ipv6, 
   n = snprintf(out, capacity, "%s", pick);
   return n > 0 && (size_t)n < capacity ? 0 : -1;
 }
-static int resolve(const char *address, uint16_t port, int socktype,
-                   int passive, int family, int prefer_ipv6,
-                   struct sockaddr_storage *out, socklen_t *size) {
-  struct addrinfo hints, *result = NULL, *pick;
+/* This machine itself: the loopback and the unspecified addresses, also mapped to IPv6 */
+static int is_local_sockaddr(const struct sockaddr *a) {
+  if (a->sa_family == AF_INET) {
+    const uint32_t ip = ntohl(((const struct sockaddr_in *)(const void *)a)->sin_addr.s_addr);
+    return ip >> 24 == 127 || ip >> 24 == 0;
+  }
+  if (a->sa_family == AF_INET6) {
+    const struct in6_addr *ip = &((const struct sockaddr_in6 *)(const void *)a)->sin6_addr;
+    if (IN6_IS_ADDR_V4MAPPED(ip))
+      return ip->s6_addr[12] == 127 || ip->s6_addr[12] == 0;
+    return IN6_IS_ADDR_LOOPBACK(ip) || IN6_IS_ADDR_UNSPECIFIED(ip);
+  }
+  return 0;
+}
+/* With skip_local, addresses of this machine are passed over; EACCES when there is no other. */
+static int resolve_to(const char *address, uint16_t port, int socktype,
+                      int passive, int family, int prefer_ipv6, int skip_local,
+                      struct sockaddr_storage *out, socklen_t *size) {
+  struct addrinfo hints, *result = NULL, *pick, *entry;
   char service[6];
   int rc;
   memset(&hints, 0, sizeof(hints));
@@ -826,12 +842,17 @@ static int resolve(const char *address, uint16_t port, int socktype,
     errno = EINVAL;
     return -1;
   }
-  pick = result;
-  if (prefer_ipv6)
-    for (pick = result; pick && pick->ai_family != AF_INET6;)
-      pick = pick->ai_next;
-  if (!pick)
-    pick = result;
+  for (pick = NULL, entry = result; entry; entry = entry->ai_next) {
+    if (skip_local && is_local_sockaddr(entry->ai_addr))
+      continue;
+    if (!pick || (prefer_ipv6 && pick->ai_family != AF_INET6 && entry->ai_family == AF_INET6))
+      pick = entry;
+  }
+  if (!pick) {
+    freeaddrinfo(result);
+    errno = EACCES;
+    return -1;
+  }
   if (pick->ai_addrlen > sizeof(*out)) {
     freeaddrinfo(result);
     errno = EINVAL;
@@ -841,6 +862,11 @@ static int resolve(const char *address, uint16_t port, int socktype,
   *size = (socklen_t)pick->ai_addrlen;
   freeaddrinfo(result);
   return 0;
+}
+static int resolve(const char *address, uint16_t port, int socktype,
+                   int passive, int family, int prefer_ipv6,
+                   struct sockaddr_storage *out, socklen_t *size) {
+  return resolve_to(address, port, socktype, passive, family, prefer_ipv6, 0, out, size);
 }
 static int is_numeric_host(const char *address) {
   struct addrinfo hints, *result = NULL;
@@ -864,7 +890,9 @@ static void *lookup_run(void *argument) {
   socklen_t size = 0;
   int failed, abandoned;
   memset(&address, 0, sizeof(address));
-  failed = resolve(l->name, l->port, SOCK_STREAM, 0, AF_UNSPEC, l->prefer_ipv6, &address, &size) < 0;
+  failed = resolve_to(l->name, l->port, SOCK_STREAM, 0, AF_UNSPEC, l->prefer_ipv6, l->skip_local, &address, &size) < 0
+               ? errno
+               : 0;
   (void)pthread_mutex_lock(&l->lock);
   l->failed = failed;
   l->address = address;
@@ -876,7 +904,7 @@ static void *lookup_run(void *argument) {
     lookup_free(l);
   return NULL;
 }
-static host_lookup *lookup_start(const char *name, uint16_t port, int prefer_ipv6) {
+static host_lookup *lookup_start(const char *name, uint16_t port, int prefer_ipv6, int skip_local) {
   host_lookup *l = calloc(1, sizeof(*l));
   pthread_attr_t attributes;
   pthread_t thread;
@@ -889,6 +917,7 @@ static host_lookup *lookup_start(const char *name, uint16_t port, int prefer_ipv
   strcpy(l->name, name);
   l->port = port;
   l->prefer_ipv6 = prefer_ipv6;
+  l->skip_local = skip_local;
   if (!pthread_attr_init(&attributes)) {
     /* signals stay with the thread that runs the node */
     (void)sigfillset(&all);
@@ -924,7 +953,7 @@ static int looked_up(rnc_host *h, host_interface *f) {
   const char *name = f->rnode_tcp ? f->address + 6 : f->address;
   int done, failed;
   if (!l) {
-    f->lookup = lookup_start(name, f->lookup_port, f->lookup_ipv6);
+    f->lookup = lookup_start(name, f->lookup_port, f->lookup_ipv6, f->refuse_local);
     if (!f->lookup)
       note_connect_failure(h, f);
     return 0;
@@ -940,10 +969,11 @@ static int looked_up(rnc_host *h, host_interface *f) {
     f->peer_size = l->size;
     f->lookup_reported = 0;
   } else {
-    rnc_logf(f->lookup_reported ? RNC_LOG_DEBUG : RNC_LOG_WARNING, "host", "interface %s: cannot look up %s",
+    rnc_logf(f->lookup_reported ? RNC_LOG_DEBUG : RNC_LOG_WARNING, "host",
+             failed == EACCES ? "interface %s: %s is this machine, not connecting" : "interface %s: cannot look up %s",
              f->status.name, name);
     f->lookup_reported = 1;
-    f->status.last_errno = EINVAL;
+    f->status.last_errno = failed;
     note_connect_failure(h, f);
   }
   f->lookup = NULL;
@@ -2697,6 +2727,16 @@ static rnc_result input_packet(rnc_host *h, host_interface *f,
   }
   count_input(h, f, &p, wire_size, r);
   return pump_node(h);
+}
+rnc_result rnc_host_refuse_local(rnc_host *h, uint32_t id) {
+  host_interface *f;
+  if (!h)
+    return RNC_INVALID;
+  f = find_interface(h, id);
+  if (!f)
+    return RNC_STATE;
+  f->refuse_local = 1;
+  return RNC_OK;
 }
 rnc_result rnc_host_block_ip(rnc_host *h, const char *address) {
   struct in6_addr raw;

@@ -2149,6 +2149,50 @@ static int accept_within(rnc_host *host, int listener, uint64_t *now,
   }
   return -1;
 }
+/* An interface told to refuse this machine does not connect to a name that leads here, now or at a later lookup;
+ * one that was not told does. */
+static void refuse_local_test(void) {
+  uint8_t key[64] = {0};
+  unsigned rng = 0;
+  uint16_t port = 0;
+  uint64_t now = 1000;
+  rnc_identity id;
+  rnc_node *node;
+  rnc_host *host;
+  rnc_host_status st;
+  rnc_host_config cfg = {0};
+  struct addrinfo hints = {0}, *found = NULL;
+  int listener, accepted, refuse;
+  hints.ai_socktype = SOCK_STREAM;
+  CHECK(!getaddrinfo("localhost", "1", &hints, &found) && found);
+  listener = tcp_listener(found->ai_family, &port); /* where a connection to the name arrives */
+  freeaddrinfo(found);
+  CHECK(listener >= 0 && rnc_identity_from_private(&id, key) == RNC_OK);
+  CHECK((node = rnc_node_new(&id, 0, random_bytes, &rng)) != NULL);
+  cfg.kind = RNC_HOST_TCP_CONNECT;
+  cfg.address = "localhost";
+  cfg.port = port;
+  cfg.reconnect_wait_ms = 50;
+  for (refuse = 0; refuse < 2; ++refuse) {
+    host = rnc_host_new(node);
+    CHECK(host && rnc_host_refuse_local(host, 1) == RNC_STATE);
+    CHECK(rnc_host_add(host, 1, &cfg) == RNC_OK);
+    if (refuse)
+      CHECK(rnc_host_refuse_local(host, 1) == RNC_OK);
+    accepted = accept_within(host, listener, &now, 100);
+    CHECK((accepted >= 0) == !refuse);
+    CHECK(rnc_host_get_status(host, 1, &st) == RNC_OK);
+    if (refuse)
+      CHECK(!st.online && st.last_errno == EACCES);
+    else
+      close(accepted);
+    rnc_host_free(host);
+  }
+  CHECK(rnc_host_refuse_local(NULL, 1) == RNC_INVALID);
+  close(listener);
+  rnc_node_free(node);
+  puts("host refuse local tests passed");
+}
 /* A client added before the first step, on a clock far from zero (a real
  * monotonic clock), must connect at once, not after a reconnect wait. */
 static void connect_late_clock_test(void) {
@@ -2766,6 +2810,8 @@ int main(int argc, char **argv) {
     stuck_stream_test(0);
   else if (!strcmp(argv[1], "slow_reader"))
     slow_reader_test(0);
+  else if (!strcmp(argv[1], "refuse_local"))
+    refuse_local_test();
   else if (!strcmp(argv[1], "slow_outgoing"))
     slow_reader_test(1);
   else if (!strcmp(argv[1], "stuck_outgoing"))
