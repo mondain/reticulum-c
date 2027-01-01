@@ -50,7 +50,7 @@ static void *keep(void *p) {
 static rngit_client *C;
 static char config_dir[PATH_MAX];
 static char opt_text[65536];
-static int opt_text_set, opt_yes, opt_local, opt_offline;
+static int opt_text_set, opt_yes, opt_local, opt_offline, opt_force;
 static const char *opt_file, *opt_title, *opt_scope = "active", *opt_signer, *opt_identity, *opt_name;
 static long opt_doc = -1;
 
@@ -846,12 +846,48 @@ static int cmd_release_create(const url *u, const char *spec, const rnc_identity
   return rc;
 }
 
+/* A name from a manifest becomes a file in the current directory: a plain one, not hidden (a start-up file of
+ * the home directory, say) and without control characters, which would also reach the terminal. */
+static int stored_name_ok(const char *name) {
+  const unsigned char *c = (const unsigned char *)name;
+  if (!*c || *c == '.')
+    return 0;
+  for (; *c; ++c)
+    if (*c < 0x20 || *c == 0x7f || *c == '/')
+      return 0;
+  return 1;
+}
+/* whether name is taken, by a link to nowhere as well */
+static int name_taken(const char *name) {
+  struct stat st;
+  return !lstat(name, &st);
+}
+static int fail_taken(const char *name) {
+  fprintf(stderr, "reticulum-c-git-admin: %s exists and is something else, not replacing it (--force does)\n", name);
+  return 1;
+}
+/* writes data to a new file of a name nobody could prepare; its path is left in path */
+static int write_temporary(const uint8_t *data, size_t n, char *path, size_t cap) {
+  mode_t mask = umask(0);
+  FILE *f;
+  int fd;
+  umask(mask);
+  if (snprintf(path, cap, ".rngit-XXXXXX") >= (int)cap || (fd = mkstemp(path)) < 0)
+    return 0;
+  f = fdopen(fd, "wb");
+  if (!f)
+    close(fd);
+  if (!f || fwrite(data, 1, n, f) != n || fchmod(fd, 0666 & ~mask) || fclose(f)) {
+    unlink(path);
+    return 0;
+  }
+  return 1;
+}
 /* fetch (or, offline, verify) the artifacts a signed manifest lists */
 static int fetch_file(const url *u, const char *tag, const char *name, char *out_path, size_t cap) {
   uint8_t buf[2048];
   mp_out o = {buf, sizeof(buf), 0, 0};
   rngit_response r;
-  FILE *f;
   mp_map(&o, 4);
   mp_uint(&o, GIT_IDX_REPOSITORY); mp_cstr(&o, u->rest);
   mp_cstr(&o, "operation"); mp_cstr(&o, "fetch");
@@ -864,10 +900,9 @@ static int fetch_file(const url *u, const char *tag, const char *name, char *out
     free(r.data);
     return 0;
   }
-  snprintf(out_path, cap, "%s.part", name);
-  f = fopen(out_path, "wb");
-  if (!f || fwrite(r.data, 1, r.size, f) != r.size || fclose(f)) {
+  if (!write_temporary(r.data, r.size, out_path, cap)) {
     free(r.data);
+    fail("Could not write a fetched file");
     return 0;
   }
   printf("  Transferring %s: 100%% (%zu B)\n", name, r.size);
@@ -931,6 +966,9 @@ static int cmd_release_fetch(url *u, const char *spec, const char *manifest_file
   printf("Release manifest validated, signed by ");
   print_hash_pretty(info->signer);
   putchar('\n');
+  if (!have_required && !opt_offline)
+    fputs("Anyone can sign a release: check that this is the publisher you expect, or require them with --signer HASH\n",
+          stderr);
   meta = map_get(map_get(&info->root, "meta"), "name") ? map_get(&info->root, "meta") : NULL;
   if (!meta)
     return fail("Incomplete package data in manifest");
@@ -946,14 +984,28 @@ static int cmd_release_fetch(url *u, const char *spec, const char *manifest_file
       return fail("Invalid data in release manifest");
     if (origin->type != V_BIN || origin->n != 16)
       return fail("Invalid origin hash length in manifest");
-    if (!manifest_file) {
-      char out_name[300];
-      FILE *f;
+    {
+      char out_name[300], tmp[32];
+      uint8_t *old = NULL;
+      size_t old_n = 0;
+      int same;
       snprintf(out_name, sizeof(out_name), "%s_%s.rsm", str_of(name, nbuf, sizeof(nbuf)), str_of(version, vbuf, sizeof(vbuf)));
-      f = fopen(out_name, "wb");
-      if (f) {
-        fwrite(manifest, 1, manifest_n, f);
-        fclose(f);
+      if (!stored_name_ok(out_name))
+        return fail("Refusing the package name or version in the manifest: not a plain file name");
+      if (!manifest_file) {
+        same = is_file_path(out_name) && read_whole(out_name, &old, &old_n) && old_n == manifest_n &&
+               !memcmp(old, manifest, manifest_n);
+        free(old);
+        if (!same && name_taken(out_name) && !opt_force)
+          return fail_taken(out_name);
+        if (!same) {
+          if (!write_temporary(manifest, manifest_n, tmp, sizeof(tmp)))
+            return fail("Could not store the manifest");
+          if (rename(tmp, out_name)) {
+            unlink(tmp);
+            return fail("Could not store the manifest");
+          }
+        }
       }
     }
   }
@@ -973,6 +1025,8 @@ static int cmd_release_fetch(url *u, const char *spec, const char *manifest_file
     snprintf(base, sizeof(base), "%s", b);
     if (strcmp(artifact, "all") && fnmatch(artifact, name, 0))
       continue;
+    if (!stored_name_ok(opt_offline && *base == '.' && base[1] ? base + 1 : base)) /* verifying only reads it */
+      return fail("Refusing an artifact name in the manifest: hidden, empty or with control characters");
     wanted++;
     ai = calloc(1, sizeof(*ai));
     if (!ai)
@@ -991,6 +1045,9 @@ static int cmd_release_fetch(url *u, const char *spec, const char *manifest_file
         continue;
       }
       snprintf(tmp, sizeof(tmp), "%s", base);
+    } else if (name_taken(base) && !opt_force) {
+      free(ai);
+      return fail_taken(base);
     } else if (!fetch_file(u, tag, base, tmp, sizeof(tmp))) {
       free(ai);
       return 1;
@@ -1004,8 +1061,10 @@ static int cmd_release_fetch(url *u, const char *spec, const char *manifest_file
         return fail("Fetched file does not match the manifest, aborting");
       }
     } else {
-      if (!opt_offline && rename(tmp, base))
+      if (!opt_offline && rename(tmp, base)) {
+        unlink(tmp);
         return fail("Could not store a fetched file");
+      }
       if (opt_offline)
         printf("  File %s validated against manifest %s\n", base, manifest_file);
       valid_count++;
@@ -1302,7 +1361,7 @@ static void usage(void) {
         "  gperms|rperms URL get | set FILE|-\n"
         "  release URL list | view TAG | delete TAG [-y] | latest TAG [-y]\n"
         "  release URL create TAG:DIR [-s IDFILE] [-n NAME] [-L] (-m TEXT | -F FILE)\n"
-        "  release URL|MANIFEST.rsm fetch TAG:ARTIFACT|all [--signer HASH] | verify\n"
+        "  release URL|MANIFEST.rsm fetch TAG:ARTIFACT|all [--signer HASH] [--force] | verify\n"
         "  work URL list [--scope S] | view|delete|complete|activate -d ID\n"
         "  work URL create|propose -t TITLE (-m TEXT | -F FILE | -) | edit -d ID [-t T] (...)\n"
         "  work URL update -d ID (-m TEXT | -F FILE) | perms -d ID get | set FILE|-\n",
@@ -1341,6 +1400,8 @@ int main(int argc, char **argv) {
       opt_name = NEXT;
     else if (!strcmp(argv[i], "-y"))
       opt_yes = 1;
+    else if (!strcmp(argv[i], "--force"))
+      opt_force = 1;
     else if (!strcmp(argv[i], "-L") || !strcmp(argv[i], "--local"))
       opt_local = 1;
     else if (!strcmp(argv[i], "-o") || !strcmp(argv[i], "--offline"))

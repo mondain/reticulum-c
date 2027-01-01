@@ -964,10 +964,11 @@ done:
   return RNC_OK;
 }
 
-/* resolve_group_permission: the group's own lists only. */
+/* resolve_group_permission: the group's own lists only. Stricter than the reference, which lets a blocked
+ * identity through here. */
 static int group_allowed(const uint8_t id[16], const group *g, int p) {
   const perm_set *gp;
-  if (!g)
+  if (!g || blocked(id))
     return 0;
   gp = &g->perms[p];
   if (gp->none) return 0;
@@ -975,6 +976,20 @@ static int group_allowed(const uint8_t id[16], const group *g, int p) {
   if (set_has(gp, id)) return 1;
   if (set_has(&g->perms[P_ADMIN], id)) return 1;
   return 0;
+}
+/* Stricter than the reference: a new repository has no name that starts with a dot (".", ".." and hidden
+ * entries) nor one the server uses for what it keeps beside another repository. */
+static int new_repo_name_ok(const char *name) {
+  static const char *const reserved[] = {".releases", ".work", ".allowed", ".allowed.tmp"};
+  size_t n = strlen(name), i;
+  if (name[0] == '.')
+    return 0;
+  for (i = 0; i < sizeof(reserved) / sizeof(reserved[0]); ++i) {
+    size_t l = strlen(reserved[i]);
+    if (n >= l && !strcmp(name + n - l, reserved[i]))
+      return 0;
+  }
+  return 1;
 }
 static void reload_group(group *g) {
   char path[PATH_MAX + 16], copy[1024];
@@ -1064,9 +1079,7 @@ static rnc_result handle_create(void *context, const char *path, const uint8_t *
           read_access ? "Not allowed" : "Not found");
     goto done;
   }
-  /* stricter than the reference: no names that start with a dot (".", ".."
-   * and hidden entries) */
-  if (name[0] == '.') {
+  if (!new_repo_name_ok(name)) {
     reply(out, cap, written, GIT_RES_INVALID_REQ, "Invalid request");
     goto done;
   }

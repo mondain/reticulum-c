@@ -322,12 +322,11 @@ done:
   sb_free(&nav);
 }
 
-/* format_diff (is_diff) / format_commit: the text with backslashes doubled,
- * then each line marked up */
+/* format_diff (is_diff) / format_commit: each line escaped and marked up */
 static void pg_format_diff(sbuf *o, const char *diff, int is_diff) {
-  char *esc = str_replace(diff, "\\", "\\\\"), *line, *next;
+  char *text = md_dup(diff, strlen(diff)), *line, *next;
   int first = 1;
-  if (!esc)
+  if (!text)
     return;
 #define PG_NL() \
   do {          \
@@ -335,7 +334,7 @@ static void pg_format_diff(sbuf *o, const char *diff, int is_diff) {
       sb_addc(o, '\n'); \
     first = 0;  \
   } while (0)
-  for (line = esc; line; line = next) {
+  for (line = text; line; line = next) {
     char *nl = strchr(line, '\n');
     if (nl) {
       *nl = 0;
@@ -385,7 +384,7 @@ static void pg_format_diff(sbuf *o, const char *diff, int is_diff) {
     }
   }
 #undef PG_NL
-  free(esc);
+  free(text);
 }
 
 static void pg_commit_page(pgreq *rq, sbuf *page) {
@@ -538,7 +537,7 @@ static void pg_commit_page(pgreq *rq, sbuf *page) {
         default: snprintf(st, sizeof(st), "%c", f->status);
         }
         sb_init(&lab);
-        m_escape(&lab, f->path);
+        sb_adds(&lab, f->path); /* pg_link takes out what has a meaning in a label */
         sb_addf(&content, "  %s ", st);
         pg_link(&content, 'b', sb_str(&lab), NULL, "/page/blob.mu", "g", c.gname, "r", c.rname, "ref", rhash, "path", f->path, NULL);
         sb_addc(&content, ' ');
@@ -642,9 +641,10 @@ static void pg_refs_page(pgreq *rq, sbuf *page) {
     for (i = 0; i < ri.nheads; ++i) {
       const ref_row *x = &ri.heads[i];
       if (x->is_default)
-        sb_addf(&content, "`F0a0%s`f `F0a0(default)`f", x->name);
-      else
-        sb_adds(&content, x->name);
+        sb_adds(&content, "`F0a0");
+      m_escape(&content, x->name);
+      if (x->is_default)
+        sb_adds(&content, "`f `F0a0(default)`f");
       sb_adds(&content, " [");
       pg_link(&content, 'b', "tree", NULL, "/page/tree.mu", "g", c.gname, "r", c.rname, "ref", x->name, NULL);
       sb_adds(&content, "] [");
@@ -664,7 +664,7 @@ static void pg_refs_page(pgreq *rq, sbuf *page) {
     sb_addc(&content, '\n');
     for (i = ri.ntags; i-- > 0;) {
       const ref_row *x = &ri.tags[i];
-      sb_adds(&content, x->name);
+      m_escape(&content, x->name);
       if (x->is_annotated)
         sb_adds(&content, " `Faa0(annotated)`f");
       sb_addf(&content, " %s%s`f [", CLR_DIM, x->short_hash);
@@ -1081,7 +1081,7 @@ static void pg_release_page(pgreq *rq, sbuf *page) {
         pg_prettysize(sz, sizeof(sz), (double)arts[i].size);
         sb_init(&l1);
         sb_addf(&l1, "%s ", pg_icon("file"));
-        m_escape(&l1, arts[i].name);
+        sb_adds(&l1, arts[i].name); /* pg_link takes out what has a meaning in a label */
         snprintf(l2, sizeof(l2), "(%s)", sz);
         pg_link(&content, 'r', sb_str(&l1), NULL, "/file/artifact", "g", c.gname, "r", c.rname, "t", tag, "a", arts[i].name, NULL);
         sb_addc(&content, ' ');

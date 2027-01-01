@@ -86,6 +86,32 @@ grep -q "Commit not signed by author <$HASHA>" out.txt || fail "wrong signer mes
 # right signer, wrong principal
 IN=pa expect 1 "wrong principal" "$TOOL" -Y verify -n git -f /dev/null -I "$HASHB" -s pa.sig
 grep -q "Principal mismatch" err.txt || fail "principal mismatch message"
+# A commit signed by A that git shows as B's: git splits headers at line feeds only, shows the last of two
+# author lines, and a commit is no tag whatever headers it carries.
+spoof() { # spoof NAME HEADER...: a commit object with those headers, signed by A
+  local name=$1 hash; shift
+  { printf 'tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n'; printf "$@"; printf 'committer t <%s> 1 +0000\n' "$HASHB"; } > "$name.head"
+  printf '\nmessage\n' > "$name.msg"
+  cat "$name.head" "$name.msg" > "$name.payload"
+  IN=$name.payload expect 0 "sign $name" "$TOOL" -Y sign -n git -f idA; cp out.txt "$name.sig"
+  { cat "$name.head"; sed -e '1s/^/gpgsig /' -e '2,$s/^/ /' "$name.sig"; cat "$name.msg"; } > "$name.commit"
+  hash=$(git -C repo hash-object --literally -t commit -w "$D/$name.commit") || fail "$name: hash-object"
+  [ "$(git -C repo log -1 --format=%ae "$hash")" = "$HASHB" ] || fail "$name: git does not show B as the author"
+  if git -C repo "${GITSIGN[@]}" verify-commit "$hash" > vc3.out 2>&1; then cat vc3.out >&2; fail "$name: a commit shown as B's, signed by A, verified"; fi
+  IN=$name.payload expect 1 "$name verify" "$TOOL" -Y verify -n git -f /dev/null -s "$name.sig"
+}
+spoof cr 'x\rauthor a <%s> 1 +0000\nauthor b <%s> 1 +0000\n' "$HASHA" "$HASHB"
+spoof twice 'author a <%s> 1 +0000\nauthor b <%s> 1 +0000\n' "$HASHA" "$HASHB"
+spoof tagger 'author b <%s> 1 +0000\ntag v1\ntagger a <%s> 1 +0000\n' "$HASHB" "$HASHA"
+# each rule by itself: two authors in the other order, and only one behind a carriage return
+refuse() { # refuse NAME HEADER...: a payload with those headers, signed by A, does not verify
+  local name=$1; shift
+  { printf 'tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n'; printf "$@"; printf '\nmessage\n'; } > "$name.payload"
+  IN=$name.payload expect 0 "sign $name" "$TOOL" -Y sign -n git -f idA; cp out.txt "$name.sig"
+  IN=$name.payload expect 1 "$name verify" "$TOOL" -Y verify -n git -f /dev/null -s "$name.sig"
+}
+refuse twice_other 'author b <%s> 1 +0000\nauthor a <%s> 1 +0000\n' "$HASHB" "$HASHA"
+refuse cr_only 'x\rauthor a <%s> 1 +0000\n' "$HASHA"
 # modified signature bytes (inside the 64 byte Ed25519 signature at offset 90)
 sigbin() { sed -e '/BEGIN SSH/d' -e '/END SSH/d' "$1" | base64 -d > "$2"; }
 rearmor() { { echo "-----BEGIN SSH SIGNATURE-----"; base64 < "$1" | tr -d '\n' | fold -w 70; echo; echo "-----END SSH SIGNATURE-----"; } > "$2"; }

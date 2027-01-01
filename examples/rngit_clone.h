@@ -393,7 +393,7 @@ static rnc_result remote_clone(const uint8_t *request_data, size_t size, const u
           group_allowed(identity, g, P_READ) ? "Not allowed" : "Not found");
     goto done;
   }
-  if (name[0] == '.' || snprintf(args->final_path, sizeof(args->final_path), "%s/%s", g->path, name) >= (int)sizeof(args->final_path)) {
+  if (!new_repo_name_ok(name) || snprintf(args->final_path, sizeof(args->final_path), "%s/%s", g->path, name) >= (int)sizeof(args->final_path)) {
     reply(out, cap, written, GIT_RES_INVALID_REQ, "Invalid request");
     goto done;
   }

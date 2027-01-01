@@ -105,6 +105,28 @@ mkdir -p got; (cd got
   if [ "$MODE" = ref_client ]; then ref release "$URL/dev/made.git" fetch "latest:all" > ../rf.log 2>&1
   else "$ADMIN" release "$URL/dev/made.git" fetch "latest:all" > ../rf.log 2>&1; fi) || { cat rf.log >&2; fail "release fetch"; }
 cmp got/tool-1.bin dist/tool-1.bin && cmp got/big.bin dist/big.bin || fail "fetched artifacts differ"
+if [ "$MODE" != ref_client ]; then
+  grep -q -- "--signer" rf.log || { cat rf.log >&2; fail "no note that the signer was not pinned"; }
+  # fetching again keeps what matches, and a pinned signer needs no note
+  (cd got && "$ADMIN" release "$URL/dev/made.git" fetch "latest:all" --signer "$CLIENT_HASH" > ../rf2.log 2>&1) || { cat rf2.log >&2; fail "second fetch"; }
+  grep -q "validated, not fetching again" rf2.log || fail "second fetch did not keep the files"
+  if grep -q -- "--signer" rf2.log; then fail "note about the signer although one was required"; fi
+  # a file of the same name that is something else stays, unless --force is given; links are not written through
+  mkdir over; echo mine > over/tool-1.bin; echo precious > over/precious
+  for l in tool-1.bin.part big.bin.part manifest.rsm.part; do ln -s precious "over/$l"; done
+  if (cd over && "$ADMIN" release "$URL/dev/made.git" fetch "latest:tool-1.bin" > ../ro.log 2>&1); then fail "fetch replaced a file"; fi
+  grep -q -- "--force" ro.log || { cat ro.log >&2; fail "refusal does not name --force"; }
+  [ "$(cat over/tool-1.bin)" = mine ] || fail "fetch changed a file it refused to replace"
+  (cd over && "$ADMIN" release "$URL/dev/made.git" fetch "latest:all" --force > ../ro2.log 2>&1) || { cat ro2.log >&2; fail "fetch --force"; }
+  cmp over/tool-1.bin dist/tool-1.bin && cmp over/big.bin dist/big.bin || fail "fetch --force content"
+  [ "$(cat over/precious)" = precious ] || fail "fetch wrote through a link"
+  [ -z "$(find over got -name '.rngit*')" ] || fail "fetch left temporary files"
+  # a stored manifest of that name that is something else stays too
+  m=$(cd got && ls ./*.rsm) || fail "no manifest stored"
+  mkdir over2; echo mine > "over2/$m"
+  if (cd over2 && "$ADMIN" release "$URL/dev/made.git" fetch "latest:tool-1.bin" > ../ro3.log 2>&1); then fail "fetch replaced a manifest"; fi
+  [ "$(cat "over2/$m")" = mine ] || fail "fetch changed a stored manifest"
+fi
 # offline verification with the C tool; a changed file is refused
 "$ADMIN" release dist/manifest.rsm verify -o >/dev/null 2>&1 || (cd dist && "$ADMIN" release manifest.rsm verify >/dev/null 2>&1) || fail "offline verify"
 cp -r dist dist_bad; echo tampered >> dist_bad/tool-1.bin
