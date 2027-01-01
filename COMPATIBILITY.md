@@ -1504,8 +1504,15 @@ short connections against a daemon) and `reticulum_node_process_status_options_r
   stops reading is closed after twelve seconds. The reference gives each connection 4 MB of queue and never waits
   for it. Here the queue is 32 packets, and the node waits for a full one so that a burst is not lost, for a
   quarter of a second and after that a tenth of the time. With that used up, packets for the connection are
-  dropped until half its queue is sent. I2P streams have the same limit but are not closed for it. The rate
-  guessed for I2P (256 kbit/s) spaces out announces only, as in the reference; data used to be held to it too.
+  dropped until half its queue is sent. Every other kind of interface has the same limit but is not closed for it.
+  The rate guessed for I2P (256 kbit/s) spaces out announces only, as in the reference; data used to be held to
+  it too.
+- Slow interfaces (below 80 kbit/s: most LoRa settings, KISS, AX.25). The node never waits for one, like the
+  reference, which queues without a limit. Here the queue is 32 packets and is shared: when it is full, the
+  interface whose packets take the most places loses its newest one, and the senders take turns. The node's own
+  packets are not dropped for a neighbour's. A packet that has waited 60 seconds is dropped, as in the firmware.
+  Announces are spaced as configured (`announce_cap`; not at all in internal mode); they used to be held to 2 %
+  whatever was set. See [the design](docs/slow-interface-design.md).
 - Repeated packets. A packet or link request for a single destination of this node is delivered, and proved,
   once. The reference remembers up to a million packets and keeps them over a restart; here it is the last 1024
   delivered (64 on the boards), and a restart forgets them. Packets for a group are not filtered, as in the
@@ -1520,7 +1527,8 @@ short connections against a daemon) and `reticulum_node_process_status_options_r
   the one not heard for the longest time goes.
 - Automatic connections to discovered interfaces skip every address of this machine itself (127.0.0.0/8, 0.0.0.0/8,
   `::1`, `::`, their IPv4-mapped forms, `localhost`) unless `autoconnect_allow_local` is set; the reference skips
-  127.0.0.1 and 0.0.0.0. A name that the name server resolves to such an address is not recognised.
+  127.0.0.1 and 0.0.0.0. A name is checked each time it is looked up: addresses of this machine are passed over, and
+  when there is no other the connection is not made.
 - Text from others on the terminal. File names in the `rncp` listener's messages, the metadata of a signature
   (`id -V --meta`), discovered interfaces and, on a terminal, a signed message are shown with a question mark in
   place of each control character. Files keep their names, and a message sent to a file or a program is unchanged.

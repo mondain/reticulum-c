@@ -668,7 +668,7 @@ static int is_yggdrasil(const char *address) {
   return inet_pton(AF_INET6, address, &a) == 1 && (a.s6_addr[0] & 0xfe) == 0x02;
 }
 /* This machine itself, in any form that leads there: an announcement must not make the daemon talk to a service that
- * only listens locally. The resolver is asked, without a lookup, since it also takes forms such as 127.1 and 0x7f.1. */
+ * only listens locally. A name that leads here is refused when it is looked up (rnc_host_refuse_local). The resolver is asked, without a lookup, since it also takes forms such as 127.1 and 0x7f.1. */
 static int is_local_address(const char *address) {
   struct addrinfo hints = {0}, *found = NULL;
   struct in6_addr a6;
@@ -756,6 +756,8 @@ static void autoconnect(const rnc_discovery_record *rec) {
     rnc_logf(RNC_LOG_ERROR, "discovery", "cannot auto-connect %s", name);
     return;
   }
+  if (!c->autoconnect_allow_local)
+    (void)rnc_host_refuse_local(mgmt.host, AUTOCONNECT_ID_BASE + disc.ac_next_id);
   disc.ac[slot].used = 1;
   disc.ac[slot].id = AUTOCONNECT_ID_BASE + disc.ac_next_id++;
   disc.ac[slot].down_since = 0;

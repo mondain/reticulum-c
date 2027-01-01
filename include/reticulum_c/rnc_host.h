@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 #define RNC_HOST_SLOTS 24u
-#define RNC_HOST_QUEUE_FRAMES 32u
+#define RNC_HOST_QUEUE_FRAMES 32u /* of each interface; what has no place is dropped, see docs/slow-interface-design.md */
 #define RNC_HOST_FRAME_MAX (2u * (RNC_MAX_FRAME + 1u) + 2u)
 #define RNC_HOST_AUTO_PEER_TIMEOUT 22000u
 typedef enum rnc_host_kind {
@@ -206,8 +206,8 @@ typedef struct rnc_host_status {
   /* bytes received here and discarded (rnc_node_input_class, bad IFAC, undecodable); they are not in rx_bytes */
   uint64_t filtered_bytes;
   /* backpressure (the reference's Backbone ingress and egress control). Reading from a TCP peer that connected to this
-   * host is held back while the host's event queue is deep and it is the busiest producer. The outgoing queue of any
-   * TCP connection or I2P stream counts as stalled once nothing drains from it, or too slowly: what does not fit in
+   * host is held back while the host's event queue is deep and it is the busiest producer. The outgoing queue of
+   * any interface counts as stalled once nothing drains from it, or too slowly for its traffic: what does not fit in
    * it is then dropped */
   int ingress_gated, tx_stalled;
   uint64_t ingress_throttles;
@@ -318,6 +318,11 @@ typedef struct rnc_host_totals {
 rnc_result rnc_host_block_ip(rnc_host *host, const char *address);
 /* The index-th address a listening interface is refusing for flapping; RNC_AGAIN past the last one. */
 rnc_result rnc_host_blocked_ip(const rnc_host *host, uint32_t interface_id, size_t index, char *out, size_t size);
+/* For a TCP_CONNECT interface given by name, right after rnc_host_add() and before the next step: do not connect to
+ * an address of this machine itself (127.0.0.0/8, 0.0.0.0/8, ::1, ::, also mapped to IPv6), whenever the name leads
+ * to one. That counts as a failed attempt with last_errno EACCES. An address in numbers has been used by then, so the
+ * caller checks that itself. RNC_STATE when there is no such interface. */
+rnc_result rnc_host_refuse_local(rnc_host *host, uint32_t interface_id);
 rnc_result rnc_host_get_totals(const rnc_host *host, rnc_host_totals *totals);
 rnc_result rnc_host_status_at(const rnc_host *host, size_t index,
                               rnc_host_status *status);

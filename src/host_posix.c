@@ -325,6 +325,8 @@ done:
 typedef struct host_frame {
   size_t size, offset, wire_size;
   int announce, control, beacon, path_request;
+  uint32_t source;    /* whose packet it is, see rnc_node_event_source */
+  uint64_t queued_at;
   uint8_t data[RNC_HOST_FRAME_MAX];
 } host_frame;
 /* KISS TNCs share one setup sequence, ready-flow control and station ID. */
@@ -389,7 +391,8 @@ typedef struct host_auto_device {
  * finds the other side finished with it frees it. */
 typedef struct host_lookup {
   pthread_mutex_t lock;
-  int done, abandoned, failed, prefer_ipv6;
+  int done, abandoned, prefer_ipv6, skip_local;
+  int failed; /* the errno, 0 for an address */
   uint16_t port;
   struct sockaddr_storage address;
   socklen_t size;
@@ -405,7 +408,7 @@ typedef struct host_interface {
   unsigned adopted_count;
   uint64_t rescan_at;
   /* a TCP target given by name (`address`), looked up again for every connection */
-  int by_name, lookup_ipv6, lookup_reported;
+  int by_name, lookup_ipv6, lookup_reported, refuse_local;
   uint16_t lookup_port;
   host_lookup *lookup;
   int auto_permanent, i2p_tunneled, tunnel_plain;
@@ -488,7 +491,7 @@ typedef struct host_interface {
   int pending;
   rnc_packet pending_packet;
   size_t pending_wire_size;
-  uint64_t retry_at, next_tx, next_announce, discover_at, last_heard;
+  uint64_t retry_at, next_tx, discover_at, last_heard;
   /* ingress control: packets and bytes taken in the current window, and whether reading is held back until
    * ic_hold_until; egress control: what had been sent at the last look, when something last drained, and the
    * run of looks without progress */
@@ -496,6 +499,13 @@ typedef struct host_interface {
   unsigned ec_zero_ticks, ec_held; /* ec_held: how much it has lately held up the node, in tenths of a millisecond */
   int ic_gated, ec_stalled, ec_blocked; /* ec_blocked: the socket took nothing at the last try */
   int ec_slow;                          /* it used up its allowance for that, see egress_allowance */
+  int ec_hindered;                      /* the last look at the queue sent nothing: no room, not ready, or the bit rate */
+  int ec_crowded;                       /* a slow interface that has more to send than it can, see share_queue */
+  struct {
+    uint32_t source;
+    uint64_t turn; /* 0 = free */
+  } served[RNC_HOST_SLOTS + 2u]; /* the last turn of each sender on a slow interface */
+  uint64_t turns;
 } host_interface;
 struct rnc_host {
   rnc_node *node;
@@ -809,10 +819,25 @@ int rnc_host_device_address(const char *device, int broadcast, int prefer_ipv6, 
   n = snprintf(out, capacity, "%s", pick);
   return n > 0 && (size_t)n < capacity ? 0 : -1;
 }
-static int resolve(const char *address, uint16_t port, int socktype,
-                   int passive, int family, int prefer_ipv6,
-                   struct sockaddr_storage *out, socklen_t *size) {
-  struct addrinfo hints, *result = NULL, *pick;
+/* This machine itself: the loopback and the unspecified addresses, also mapped to IPv6 */
+static int is_local_sockaddr(const struct sockaddr *a) {
+  if (a->sa_family == AF_INET) {
+    const uint32_t ip = ntohl(((const struct sockaddr_in *)(const void *)a)->sin_addr.s_addr);
+    return ip >> 24 == 127 || ip >> 24 == 0;
+  }
+  if (a->sa_family == AF_INET6) {
+    const struct in6_addr *ip = &((const struct sockaddr_in6 *)(const void *)a)->sin6_addr;
+    if (IN6_IS_ADDR_V4MAPPED(ip))
+      return ip->s6_addr[12] == 127 || ip->s6_addr[12] == 0;
+    return IN6_IS_ADDR_LOOPBACK(ip) || IN6_IS_ADDR_UNSPECIFIED(ip);
+  }
+  return 0;
+}
+/* With skip_local, addresses of this machine are passed over; EACCES when there is no other. */
+static int resolve_to(const char *address, uint16_t port, int socktype,
+                      int passive, int family, int prefer_ipv6, int skip_local,
+                      struct sockaddr_storage *out, socklen_t *size) {
+  struct addrinfo hints, *result = NULL, *pick, *entry;
   char service[6];
   int rc;
   memset(&hints, 0, sizeof(hints));
@@ -826,12 +851,17 @@ static int resolve(const char *address, uint16_t port, int socktype,
     errno = EINVAL;
     return -1;
   }
-  pick = result;
-  if (prefer_ipv6)
-    for (pick = result; pick && pick->ai_family != AF_INET6;)
-      pick = pick->ai_next;
-  if (!pick)
-    pick = result;
+  for (pick = NULL, entry = result; entry; entry = entry->ai_next) {
+    if (skip_local && is_local_sockaddr(entry->ai_addr))
+      continue;
+    if (!pick || (prefer_ipv6 && pick->ai_family != AF_INET6 && entry->ai_family == AF_INET6))
+      pick = entry;
+  }
+  if (!pick) {
+    freeaddrinfo(result);
+    errno = EACCES;
+    return -1;
+  }
   if (pick->ai_addrlen > sizeof(*out)) {
     freeaddrinfo(result);
     errno = EINVAL;
@@ -841,6 +871,11 @@ static int resolve(const char *address, uint16_t port, int socktype,
   *size = (socklen_t)pick->ai_addrlen;
   freeaddrinfo(result);
   return 0;
+}
+static int resolve(const char *address, uint16_t port, int socktype,
+                   int passive, int family, int prefer_ipv6,
+                   struct sockaddr_storage *out, socklen_t *size) {
+  return resolve_to(address, port, socktype, passive, family, prefer_ipv6, 0, out, size);
 }
 static int is_numeric_host(const char *address) {
   struct addrinfo hints, *result = NULL;
@@ -864,7 +899,9 @@ static void *lookup_run(void *argument) {
   socklen_t size = 0;
   int failed, abandoned;
   memset(&address, 0, sizeof(address));
-  failed = resolve(l->name, l->port, SOCK_STREAM, 0, AF_UNSPEC, l->prefer_ipv6, &address, &size) < 0;
+  failed = resolve_to(l->name, l->port, SOCK_STREAM, 0, AF_UNSPEC, l->prefer_ipv6, l->skip_local, &address, &size) < 0
+               ? errno
+               : 0;
   (void)pthread_mutex_lock(&l->lock);
   l->failed = failed;
   l->address = address;
@@ -876,7 +913,7 @@ static void *lookup_run(void *argument) {
     lookup_free(l);
   return NULL;
 }
-static host_lookup *lookup_start(const char *name, uint16_t port, int prefer_ipv6) {
+static host_lookup *lookup_start(const char *name, uint16_t port, int prefer_ipv6, int skip_local) {
   host_lookup *l = calloc(1, sizeof(*l));
   pthread_attr_t attributes;
   pthread_t thread;
@@ -889,6 +926,7 @@ static host_lookup *lookup_start(const char *name, uint16_t port, int prefer_ipv
   strcpy(l->name, name);
   l->port = port;
   l->prefer_ipv6 = prefer_ipv6;
+  l->skip_local = skip_local;
   if (!pthread_attr_init(&attributes)) {
     /* signals stay with the thread that runs the node */
     (void)sigfillset(&all);
@@ -924,7 +962,7 @@ static int looked_up(rnc_host *h, host_interface *f) {
   const char *name = f->rnode_tcp ? f->address + 6 : f->address;
   int done, failed;
   if (!l) {
-    f->lookup = lookup_start(name, f->lookup_port, f->lookup_ipv6);
+    f->lookup = lookup_start(name, f->lookup_port, f->lookup_ipv6, f->refuse_local);
     if (!f->lookup)
       note_connect_failure(h, f);
     return 0;
@@ -940,10 +978,11 @@ static int looked_up(rnc_host *h, host_interface *f) {
     f->peer_size = l->size;
     f->lookup_reported = 0;
   } else {
-    rnc_logf(f->lookup_reported ? RNC_LOG_DEBUG : RNC_LOG_WARNING, "host", "interface %s: cannot look up %s",
+    rnc_logf(f->lookup_reported ? RNC_LOG_DEBUG : RNC_LOG_WARNING, "host",
+             failed == EACCES ? "interface %s: %s is this machine, not connecting" : "interface %s: cannot look up %s",
              f->status.name, name);
     f->lookup_reported = 1;
-    f->status.last_errno = EINVAL;
+    f->status.last_errno = failed;
     note_connect_failure(h, f);
   }
   f->lookup = NULL;
@@ -1763,8 +1802,9 @@ rnc_host *rnc_host_new(rnc_node *node) {
  * The node waits for a connection whose queue and socket are both full, so that a burst is not lost. The reference
  * never waits, it has 4 MB of queue for each. So the wait has an allowance, a quarter of a second and after that a
  * tenth of the time; with it used up, packets for the connection are dropped until half its queue is sent. A peer
- * that reads slowly loses packets, and does not slow the others down. This goes for I2P streams too, which are not
- * closed for it: a tunnel may take a while, and has its own watchdog. */
+ * that reads slowly loses packets, and does not slow the others down. This goes for every other kind of interface
+ * too, which are not closed for it: a tunnel may take a while, and has its own watchdog. Interfaces that are slow
+ * by nature have rules of their own, see SLOW_PACKET_MS. */
 #define IC_INTERVAL_MS 250u
 #define IC_HOLD_FACTOR 1.5
 #define IC_HEADROOM 32u
@@ -1773,16 +1813,29 @@ rnc_host *rnc_host_new(rnc_node *node) {
 #define EC_DEAD_TIME_MS 12000u
 #define EC_HOLD_MS 250u
 #define EC_HOLD_STEP_MS 50u /* the most one step counts for: the application may have been away */
+/* An interface on which a full packet takes longer than this is slow. Waiting for a place in its queue would stop
+ * the node for seconds and not help: the host never waits for it, but shares the queue among the senders. Other
+ * interfaces of any kind have the allowance above. */
+#define SLOW_PACKET_MS 50u
+#define QUEUE_LIFE_MS 60000u /* as in the firmware (RNC_LORA_TXQ_LIFE_MS) */
+static uint64_t full_packet_ms(const host_interface *f, unsigned packets) {
+  return (uint64_t)RNC_MTU * 8000u * packets / (f->bitrate ? f->bitrate : 1u);
+}
+static int slow_interface(const host_interface *f) {
+  if (!f->radio.bitrate) { /* the rate is a guess */
+    if (TNC_KIND(f->status.kind))
+      return 1;
+    if (f->status.kind == RNC_HOST_SERIAL && f->radio.serial_baud)
+      return (uint64_t)RNC_MTU * 8000u / f->radio.serial_baud > SLOW_PACKET_MS;
+  }
+  return full_packet_ms(f, 1) > SLOW_PACKET_MS;
+}
 static int dp_peer(const host_interface *f) {
   return f->used && f->accepted && f->status.kind == RNC_HOST_TCP_CONNECT && !f->status.local && !f->sam_role &&
          f->node_added;
 }
 static int ec_peer(const host_interface *f) {
   return f->used && f->status.kind == RNC_HOST_TCP_CONNECT && !f->sam_role && f->node_added && !f->connecting;
-}
-static int ec_waited_for(const host_interface *f) {
-  return f->used && f->status.kind == RNC_HOST_TCP_CONNECT && (!f->sam_role || f->sam_streamed) && f->node_added &&
-         !f->connecting;
 }
 static size_t wm_high(void) { return RNC_NODE_EVENTS * 90u / 100u < 4u ? 4u : RNC_NODE_EVENTS * 90u / 100u; }
 static size_t wm_mid(void) { return RNC_NODE_EVENTS * 68u / 100u < 2u ? 2u : RNC_NODE_EVENTS * 68u / 100u; }
@@ -1903,7 +1956,7 @@ static void egress_allowance(rnc_host *h, uint64_t elapsed) {
     host_interface *f = &h->interfaces[i];
     if (!f->used)
       continue;
-    if (ec_waited_for(f) && f->ec_blocked && h->held && h->held_event.type == RNC_NODE_SEND &&
+    if (f->node_added && f->ec_hindered && h->held && h->held_event.type == RNC_NODE_SEND &&
         h->held_event.interface_id == f->status.interface_id)
       f->ec_held += ms * 10u;
     else
@@ -1913,7 +1966,9 @@ static void egress_allowance(rnc_host *h, uint64_t elapsed) {
       f->ec_slow = 1;
     } else if (f->ec_slow && f->queue_count * 2u <= RNC_HOST_QUEUE_FRAMES)
       f->ec_slow = 0;
-    f->status.tx_stalled = f->ec_stalled || f->ec_slow;
+    if (f->ec_crowded && f->queue_count * 2u <= RNC_HOST_QUEUE_FRAMES)
+      f->ec_crowded = 0;
+    f->status.tx_stalled = f->ec_stalled || f->ec_slow || f->ec_crowded;
   }
 }
 /* Radio off, then "the host leaves", as the reference does when it exits. A radio left on keeps receiving, and applies
@@ -2490,19 +2545,113 @@ rnc_result rnc_host_poll(rnc_host *h, rnc_host_event *out) {
   --h->count;
   return RNC_OK;
 }
-static rnc_result queue_packet(host_interface *f, const rnc_packet *p) {
+static void remove_frame(host_interface *f, size_t index) {
+  if (index + 1u < f->queue_count)
+    memmove(&f->queue[index], &f->queue[index + 1u], (f->queue_count - index - 1u) * sizeof(f->queue[0]));
+  --f->queue_count;
+  memset(&f->queue[f->queue_count], 0, sizeof(f->queue[0]));
+}
+/* Commands, the station's call sign and a packet already partly written are not for dropping. */
+static int can_drop(const host_frame *q) { return !q->offset && !q->control && !q->beacon; }
+/* What has waited too long is of no use to anyone: whoever sent it has given up or sent it again. On a very slow
+ * interface the limit is the time of four full packets, the window of a transfer there. */
+static void drop_old(rnc_host *h, host_interface *f) {
+  const uint64_t four = full_packet_ms(f, 4);
+  const uint64_t life = four > QUEUE_LIFE_MS ? four : QUEUE_LIFE_MS;
+  size_t i;
+  for (i = 0; i < f->queue_count;)
+    if (can_drop(&f->queue[i]) && h->now > f->queue[i].queued_at + life) {
+      ++f->status.dropped_packets;
+      remove_frame(f, i);
+    } else
+      ++i;
+}
+static size_t waiting_from(const host_interface *f, uint32_t source) {
+  size_t i, n = 0;
+  for (i = 0; i < f->queue_count; ++i)
+    n += f->queue[i].source == source && can_drop(&f->queue[i]);
+  return n;
+}
+/* Takes the newest packet from the sender that has the most in the queue, if those are more than `most`. The node's
+ * own packets only with `own`. 1 if there is a place now. */
+static int drop_newest(host_interface *f, size_t most, int own) {
+  size_t i, victim = f->queue_count;
+  for (i = 0; i < f->queue_count; ++i)
+    if (can_drop(&f->queue[i]) && (f->queue[i].source || own)) {
+      size_t n = waiting_from(f, f->queue[i].source);
+      /* the last packet of the sender found: later ones of the same sender replace it */
+      if (n > most || (victim < f->queue_count && f->queue[i].source == f->queue[victim].source)) {
+        most = n;
+        victim = i;
+      }
+    }
+  if (victim == f->queue_count)
+    return 0;
+  ++f->status.dropped_packets;
+  remove_frame(f, victim);
+  return 1;
+}
+/* The queue of a slow interface is full. The sender with the most packets in it loses its newest one to a sender
+ * with fewer. The node's own packets are not given up for a neighbour's. 1 if there is a place now. */
+static int share_queue(host_interface *f, uint32_t source) {
+  if (!f->ec_crowded) {
+    rnc_logf(RNC_LOG_DEBUG, "host", "%s has more to send than it can, dropping what it has no room for",
+             f->status.name);
+    f->ec_crowded = 1;
+  }
+  return drop_newest(f, waiting_from(f, source), !source);
+}
+/* The next packet of a slow interface: commands and the call sign first, then the oldest packet of the sender that
+ * was served longest ago. */
+static size_t next_in_turn(const host_interface *f) {
+  size_t i, k, best = 0;
+  uint64_t best_turn = UINT64_MAX;
+  for (i = 0; i < f->queue_count; ++i) {
+    uint64_t turn = 0;
+    if (f->queue[i].control || f->queue[i].beacon)
+      return i;
+    for (k = 0; k < sizeof(f->served) / sizeof(f->served[0]); ++k)
+      if (f->served[k].turn && f->served[k].source == f->queue[i].source)
+        turn = f->served[k].turn;
+    if (turn < best_turn) {
+      best_turn = turn;
+      best = i;
+    }
+  }
+  return best;
+}
+static void note_turn(host_interface *f, uint32_t source) {
+  size_t k, slot = 0;
+  for (k = 0; k < sizeof(f->served) / sizeof(f->served[0]); ++k) {
+    if (f->served[k].turn && f->served[k].source == source) {
+      slot = k;
+      break;
+    }
+    if (f->served[k].turn < f->served[slot].turn)
+      slot = k;
+  }
+  f->served[slot].source = source;
+  f->served[slot].turn = ++f->turns;
+}
+static rnc_result queue_packet(rnc_host *h, host_interface *f, const rnc_packet *p, uint32_t source) {
   uint8_t raw[RNC_MAX_MTU], wire[RNC_MAX_FRAME];
   size_t n, m;
   rnc_result r;
   host_frame *q;
-  if (f->queue_count == RNC_HOST_QUEUE_FRAMES)
-    /* a peer that has stopped taking data, or takes it slowly, must not hold up the node */
-    return f->ec_stalled || f->ec_slow ? RNC_NO_SPACE : RNC_AGAIN;
   r = rnc_packet_encode(p, raw, sizeof(raw), &n);
   if (r != RNC_OK)
     return r;
   if (n > f->status.mtu)
     return RNC_UNSUPPORTED;
+  if (f->queue_count == RNC_HOST_QUEUE_FRAMES)
+    drop_old(h, f);
+  if (f->queue_count == RNC_HOST_QUEUE_FRAMES) {
+    if (slow_interface(f)) {
+      if (!share_queue(f, source))
+        return RNC_NO_SPACE;
+    } else /* a peer that has stopped taking data, or takes it slowly, must not hold up the node */
+      return f->ec_stalled || f->ec_slow ? RNC_NO_SPACE : RNC_AGAIN;
+  }
   if (f->has_ifac) {
     r = rnc_ifac_apply(&f->ifac, raw, n, wire, sizeof(wire), &m);
     if (r != RNC_OK)
@@ -2519,6 +2668,8 @@ static rnc_result queue_packet(host_interface *f, const rnc_packet *p) {
     q->path_request = !q->announce && rnc_path_request_decode(p, &request) == RNC_OK;
   }
   q->wire_size = m;
+  q->source = source;
+  q->queued_at = h->now;
   if (f->status.kind == RNC_HOST_UDP || f->status.kind == RNC_HOST_AUTO) {
     memcpy(q->data, wire, m);
     q->size = m;
@@ -2578,10 +2729,12 @@ static rnc_result pump_node(rnc_host *h) {
     rnc_node_event e;
     rnc_result r;
     host_interface *f;
+    uint32_t source = 0;
     if (h->held)
-      e = h->held_event;
+      e = h->held_event; /* whose it is does not matter: a slow interface, which shares its queue, is not waited for */
     else {
       r = rnc_node_poll(h->node, &e);
+      source = rnc_node_event_source(h->node);
       if (r == RNC_AGAIN)
         return RNC_OK;
       if (r != RNC_OK)
@@ -2593,7 +2746,7 @@ static rnc_result pump_node(rnc_host *h) {
         h->held = 0;
         continue;
       }
-      r = queue_packet(f, &e.packet);
+      r = queue_packet(h, f, &e.packet, source);
       if (r == RNC_AGAIN) {
         h->held = 1;
         h->held_event = e;
@@ -2697,6 +2850,16 @@ static rnc_result input_packet(rnc_host *h, host_interface *f,
   }
   count_input(h, f, &p, wire_size, r);
   return pump_node(h);
+}
+rnc_result rnc_host_refuse_local(rnc_host *h, uint32_t id) {
+  host_interface *f;
+  if (!h)
+    return RNC_INVALID;
+  f = find_interface(h, id);
+  if (!f)
+    return RNC_STATE;
+  f->refuse_local = 1;
+  return RNC_OK;
 }
 rnc_result rnc_host_block_ip(rnc_host *h, const char *address) {
   struct in6_addr raw;
@@ -4029,7 +4192,8 @@ static rnc_result receive_stream(rnc_host *h, host_interface *f,
 /* The call sign, queued on a radio as a frame of its own. 1 when it was queued. */
 static int queue_beacon(host_interface *f) {
   host_frame *b;
-  if (f->queue_count >= RNC_HOST_QUEUE_FRAMES)
+  /* a busy radio's queue is full again before every look: the call sign takes the place of a packet */
+  if (f->queue_count >= RNC_HOST_QUEUE_FRAMES && !drop_newest(f, 0, 1))
     return 0;
   b = &f->queue[f->queue_count];
   memset(b, 0, sizeof(*b));
@@ -4070,6 +4234,8 @@ static rnc_result flush_interface(rnc_host *h, host_interface *f) {
   size_t i, index = 0;
   ssize_t sent;
   int fd, delivered = 1;
+  f->ec_hindered = 1;
+  drop_old(h, f);
   if (f->status.kind == RNC_HOST_RNODE_MULTI)
     multi_station_id(h, f);
   else if (!f->multi_sub && f->callsign_size && f->first_tx_set && f->status.online && f->status.radio_ready &&
@@ -4088,13 +4254,8 @@ static rnc_result flush_interface(rnc_host *h, host_interface *f) {
   if (i == f->queue_count) {
     if (h->now < f->next_tx)
       return RNC_OK;
-    if (f->queue[0].announce && h->now < f->next_announce) {
-      for (index = 1; index < f->queue_count && f->queue[index].announce;
-           ++index) {
-      }
-      if (index == f->queue_count)
-        return RNC_OK;
-    }
+    if (slow_interface(f))
+      index = next_in_turn(f);
   }
   q = &f->queue[index];
   if (f->status.kind == RNC_HOST_RNODE && !q->control &&
@@ -4151,6 +4312,7 @@ static rnc_result flush_interface(rnc_host *h, host_interface *f) {
       return RNC_OK;
     }
   }
+  f->ec_hindered = 0;
   f->last_write_ms = h->now;
   if ((f->status.kind == RNC_HOST_UDP || f->status.kind == RNC_HOST_AUTO) &&
       sent != (ssize_t)q->size) {
@@ -4166,10 +4328,10 @@ static rnc_result flush_interface(rnc_host *h, host_interface *f) {
         ((uint64_t)q->size * 8000u + f->bitrate - 1u) / f->bitrate;
     if (!duration)
       duration = 1;
-    /* the rate of an I2P stream is a guess, good for spacing announces as in the reference, not for holding up data */
+    /* the rate of an I2P stream is a guess, good for spacing announces (the node does it), not for holding up data */
     f->next_tx = h->now + (f->sam_streamed ? 0u : duration);
-    if (q->announce)
-      f->next_announce = h->now + duration * 50u;
+    if (!q->control && !q->beacon)
+      note_turn(f, q->source);
     if (q->beacon) {
       if (f->flow_control) {
         f->ready = 0;
@@ -4203,11 +4365,7 @@ static rnc_result flush_interface(rnc_host *h, host_interface *f) {
         f->lock_at = h->now;
       }
     }
-    if (index + 1u < f->queue_count)
-      memmove(&f->queue[index], &f->queue[index + 1u],
-              (f->queue_count - index - 1u) * sizeof(*q));
-    --f->queue_count;
-    memset(&f->queue[f->queue_count], 0, sizeof(*q));
+    remove_frame(f, index);
   }
   return RNC_OK;
 }

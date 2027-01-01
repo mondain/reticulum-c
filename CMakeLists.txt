@@ -147,7 +147,7 @@ if(BUILD_TESTING)
     endif()
     add_executable(test_node tests/test_node.c)
     target_link_libraries(test_node PRIVATE reticulum_c)
-    foreach(case paths routing mesh discovery guards state local local_pr destinations destination_data request_path_options hops_to announce_hop_limit announce_oversize path_request_hop_limit state_hop_limit state_oversize full_reverse full_links full_requests full_open_requests full_queue replayed_data held_removed internal_full_events announce_same_second announce_deferred_full gravity drops accepts_links input_class ingress_state hop_filter type_filter)
+    foreach(case paths routing mesh discovery guards state local local_pr destinations destination_data request_path_options hops_to announce_hop_limit announce_oversize path_request_hop_limit state_hop_limit state_oversize full_reverse full_links full_requests full_open_requests full_queue replayed_data held_removed internal_full_events announce_same_second announce_deferred_full gravity drops accepts_links input_class event_source ingress_state hop_filter type_filter)
         add_test(NAME reticulum_node_${case} COMMAND test_node ${case})
     endforeach()
     add_executable(test_receipt tests/test_receipt.c)
@@ -548,10 +548,10 @@ if(UNIX AND RNC_BUILD_HOST AND RNC_HAVE_OPENSSL)
     if(BUILD_TESTING)
         add_executable(test_host tests/test_host.c)
         target_link_libraries(test_host PRIVATE reticulum_c_host OpenSSL::Crypto)
-        foreach(case codecs serial network keys rnode rnode_extras rnode_detect rnode_signal rnode_stats rnode_tcp pipe ax25 fast_flap listen_limits tcp_options i2p_tunneled connect_late_clock no_output identity_files await_path serial_params kiss log tunnel pressure ingress_control egress_control idle_connections local_place stuck_local stuck_outgoing slow_reader slow_outgoing full_tables udp unix device policy)
+        foreach(case codecs serial network keys rnode rnode_extras rnode_detect rnode_signal rnode_stats rnode_tcp pipe ax25 fast_flap listen_limits tcp_options i2p_tunneled connect_late_clock no_output identity_files await_path serial_params kiss log tunnel pressure ingress_control egress_control idle_connections local_place stuck_local stuck_outgoing slow_reader slow_outgoing slow_air slow_device slow_callsign slow_pace slow_announces slow_share slow_old slow_transfer refuse_local full_tables udp unix device policy)
             add_test(NAME reticulum_host_${case} COMMAND test_host ${case})
         endforeach()
-        set_tests_properties(reticulum_host_serial reticulum_host_kiss reticulum_host_rnode reticulum_host_rnode_extras reticulum_host_rnode_detect reticulum_host_rnode_signal reticulum_host_rnode_stats reticulum_host_pipe reticulum_host_ax25 reticulum_host_pressure
+        set_tests_properties(reticulum_host_serial reticulum_host_kiss reticulum_host_rnode reticulum_host_rnode_extras reticulum_host_rnode_detect reticulum_host_rnode_signal reticulum_host_rnode_stats reticulum_host_pipe reticulum_host_ax25 reticulum_host_pressure reticulum_host_slow_device reticulum_host_slow_callsign
             PROPERTIES LABELS pty)
         set_tests_properties(reticulum_host_network reticulum_host_udp reticulum_host_await_path reticulum_host_rnode_tcp
             PROPERTIES LABELS network TIMEOUT 30)
@@ -609,10 +609,11 @@ if(UNIX AND RNC_BUILD_HOST AND RNC_HAVE_OPENSSL)
             add_test(NAME reticulum_sh_line COMMAND test_sh_line)
             add_executable(test_node_process tests/test_node_process.c)
             target_link_libraries(test_node_process PRIVATE reticulum_c_host OpenSSL::Crypto)
-            foreach(case cli panic backbone_device mtu network shared blackhole management sources probe netid disc_announce disc_listen disc_full disc_local disc_reload disc_autoconnect logging tunnel_persist stamper stamper_shutdown stamper_requests)
+            foreach(case cli panic backbone_device mtu network shared blackhole management sources probe netid disc_announce disc_listen disc_full disc_local disc_local_name disc_reload disc_autoconnect logging tunnel_persist stamper stamper_shutdown stamper_requests)
                 add_test(NAME reticulum_node_process_${case} COMMAND test_node_process
                     $<TARGET_FILE:reticulum-c-node> ${case})
             endforeach()
+            set_tests_properties(reticulum_node_process_disc_local_name PROPERTIES SKIP_RETURN_CODE 77)
             add_test(NAME reticulum_node_process_i2p COMMAND test_node_process
                 $<TARGET_FILE:reticulum-c-node> i2p $<TARGET_FILE:fake_sam>)
             set_tests_properties(reticulum_node_process_i2p PROPERTIES LABELS network TIMEOUT 60)
@@ -717,7 +718,7 @@ if(UNIX AND RNC_BUILD_HOST AND RNC_HAVE_OPENSSL)
             endif()
             set_tests_properties(reticulum_node_process_network reticulum_node_process_backbone_device reticulum_node_process_shared
                 reticulum_node_process_management
-                reticulum_node_process_sources reticulum_node_process_probe reticulum_node_process_netid reticulum_node_process_disc_announce reticulum_node_process_disc_listen reticulum_node_process_disc_full reticulum_node_process_disc_local reticulum_node_process_disc_reload reticulum_node_process_disc_autoconnect reticulum_node_process_logging reticulum_node_process_tunnel_persist reticulum_node_process_stamper reticulum_node_process_stamper_shutdown reticulum_node_process_stamper_requests
+                reticulum_node_process_sources reticulum_node_process_probe reticulum_node_process_netid reticulum_node_process_disc_announce reticulum_node_process_disc_listen reticulum_node_process_disc_full reticulum_node_process_disc_local reticulum_node_process_disc_local_name reticulum_node_process_disc_reload reticulum_node_process_disc_autoconnect reticulum_node_process_logging reticulum_node_process_tunnel_persist reticulum_node_process_stamper reticulum_node_process_stamper_shutdown reticulum_node_process_stamper_requests
                 PROPERTIES LABELS network TIMEOUT 60)
             if(RNC_INTEROP_TESTS)
                 add_test(NAME reticulum_node_process_rns COMMAND ${CMAKE_COMMAND} -E env

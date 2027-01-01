@@ -230,6 +230,8 @@ struct rnc_node {
   node_rate rates[RNC_NODE_RATES];
   node_queued queued[RNC_NODE_QUEUE];
   rnc_node_event events[RNC_NODE_EVENTS];
+  uint32_t event_source[RNC_NODE_EVENTS]; /* of each event, see rnc_node_event_source */
+  uint32_t source, polled_source;         /* of what is being handled now, and of the event polled last */
   size_t head, count;
 };
 static uint64_t after(uint64_t now, uint64_t delay) {
@@ -368,6 +370,7 @@ static rnc_node_event *emit(rnc_node *n, rnc_node_event_type type,
   e->interface_id = iface;
   if (packet)
     e->packet = *packet;
+  n->event_source[(n->head + n->count) % RNC_NODE_EVENTS] = n->source;
   n->count++;
   return e;
 }
@@ -948,6 +951,7 @@ rnc_result rnc_node_poll(rnc_node *n, rnc_node_event *event) {
     return RNC_INVALID;
   while (n->count) {
     rnc_node_event e = n->events[n->head];
+    n->polled_source = n->event_source[n->head];
     memset(&n->events[n->head], 0, sizeof(e));
     n->head = (n->head + 1) % RNC_NODE_EVENTS;
     n->count--;
@@ -2903,10 +2907,10 @@ rnc_result rnc_node_send_tracked(rnc_node *n, const rnc_packet *packet,
   memcpy(hash, digest, 32);
   return RNC_OK;
 }
+uint32_t rnc_node_event_source(const rnc_node *n) { return n ? n->polled_source : 0u; }
 unsigned rnc_node_input_class(const rnc_node *n) { return n ? n->input_class : 0u; }
-rnc_result rnc_node_input(rnc_node *n, uint32_t ingress,
-                          const rnc_packet *packet, uint64_t unix_seconds,
-                          uint64_t now) {
+static rnc_result input_from(rnc_node *n, uint32_t ingress, const rnc_packet *packet, uint64_t unix_seconds,
+                             uint64_t now) {
   rnc_packet p;
   uint8_t raw[RNC_MAX_MTU], address[16], hash[32];
   size_t size, i;
@@ -3073,6 +3077,16 @@ rnc_result rnc_node_input(rnc_node *n, uint32_t ingress,
     n->now = now;
   return r;
 }
+rnc_result rnc_node_input(rnc_node *n, uint32_t ingress, const rnc_packet *packet, uint64_t unix_seconds,
+                          uint64_t now) {
+  rnc_result r;
+  if (!n)
+    return RNC_INVALID;
+  n->source = ingress; /* whatever is sent because of this packet is on its account */
+  r = input_from(n, ingress, packet, unix_seconds, now);
+  n->source = 0;
+  return r;
+}
 rnc_result rnc_node_tick(rnc_node *n, uint64_t unix_seconds, uint64_t now) {
   size_t i, j;
   if (!n || now < n->now)
@@ -3186,7 +3200,9 @@ rnc_result rnc_node_tick(rnc_node *n, uint64_t unix_seconds, uint64_t now) {
                  rnc_hex_label(n->queued[best].packet.destination, 16, label), (unsigned)iface->id,
                  (unsigned long long)wait);
       }
+      n->source = RNC_NODE_SOURCE_SCHEDULE;
       emit(n, RNC_NODE_SEND, iface->id, &n->queued[best].packet);
+      n->source = 0;
       n->queued[best].used = 0;
       iface->announce_after = after(now, wait);
     } while (again && room(n, 1));

@@ -27,7 +27,7 @@
 # such a build) and the script fails when RNC_RELEASE=1 is set.
 set -eu
 
-IDF_IMAGE=${RNC_IDF_IMAGE:-espressif/idf:v5.4.4}
+IDF_IMAGE=${RNC_IDF_IMAGE:-espressif/idf:v5.4.4@sha256:9ce51d4ace496845678065dc86f8e55fb9c25fc9f01f45597042afa7ed546926}
 USE_DOCKER=0
 if [ "${1:-}" = "--docker" ]; then USE_DOCKER=1; shift; fi
 CHIP=${1:-}

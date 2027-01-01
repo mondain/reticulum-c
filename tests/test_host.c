@@ -11,6 +11,7 @@
 #include <poll.h>
 #include <time.h>
 #include <reticulum_c/rnc_host.h>
+#include <reticulum_c/rnc_transfer.h>
 #include <reticulum_c/rnc_log.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -1888,6 +1889,632 @@ static size_t tnc_read(int master, rnc_host_framer *parser, tnc_frame *out,
   }
   return count;
 }
+/* ---- an interface that is too slow for its traffic (docs/slow-interface-design.md) ---- */
+#define SLOW_ID 9u
+typedef struct slow_rig {
+  bp b;
+  int healthy, sink; /* sink: the far end of a UDP interface with a low bit rate */
+  uint64_t marks, asked;
+  uint64_t broadcasts;
+  unsigned late; /* times that something for the healthy connection had to wait */
+  rnc_packet far; /* a destination whose path leads over the slow interface */
+  /* what the sink received: the packets by their first data byte, and the announces */
+  unsigned arrived[256], announces, total, out_of_order;
+  uint32_t last[256];
+} slow_rig;
+static void slow_open(slow_rig *s) {
+  memset(s, 0, sizeof(*s));
+  bp_setup(&s->b);
+  s->healthy = bp_connect(&s->b, 0);
+  s->sink = -1;
+}
+/* mode and announce cap as given; the address the packets go to is the sink */
+static void slow_udp(slow_rig *s, uint32_t bitrate, unsigned mode, uint32_t cap) {
+  rnc_host_config cfg = {0};
+  struct sockaddr_in a = {0};
+  socklen_t n = sizeof(a);
+  s->sink = socket(AF_INET, SOCK_DGRAM, 0);
+  a.sin_family = AF_INET;
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  CHECK(s->sink >= 0 && !bind(s->sink, (struct sockaddr *)&a, n) && !getsockname(s->sink, (struct sockaddr *)&a, &n));
+  cfg.kind = RNC_HOST_UDP;
+  cfg.target = "127.0.0.1";
+  cfg.target_port = ntohs(a.sin_port);
+  cfg.bitrate = bitrate;
+  cfg.mode = (rnc_interface_mode)mode;
+  cfg.announce_cap_permille = cap;
+  CHECK(rnc_host_add(s->b.host, SLOW_ID, &cfg) == RNC_OK);
+  s->far = bp_announce(&s->b);
+  CHECK(rnc_node_input(s->b.node, SLOW_ID, &s->far, 1700000000, s->b.now) == RNC_OK);
+  bp_settle(&s->b);
+}
+static void slow_sink_read(slow_rig *s) {
+  uint8_t raw[RNC_MAX_MTU];
+  ssize_t got;
+  while (s->sink >= 0 && (got = recv(s->sink, raw, sizeof(raw), MSG_DONTWAIT)) > 0) {
+    rnc_packet p;
+    CHECK(rnc_packet_decode(raw, (size_t)got, &p) == RNC_OK);
+    ++s->total;
+    if ((p.flags & 3u) == RNC_ANNOUNCE)
+      ++s->announces;
+    else if (p.data_size >= 5) {
+      uint32_t serial;
+      memcpy(&serial, p.data + 1, 4);
+      if (serial <= s->last[p.data[0]])
+        ++s->out_of_order;
+      s->last[p.data[0]] = serial;
+      ++s->arrived[p.data[0]];
+    }
+  }
+}
+/* ms of time; the healthy connection is sent a packet every 10 ms */
+static void slow_run(slow_rig *s, unsigned ms) {
+  unsigned t;
+  for (t = 0; t < ms; t += 10) {
+    uint8_t want[16], tag[16] = {1};
+    char buf[8192];
+    ssize_t got, j;
+    unsigned k;
+    memset(want, 7, 16);
+    ++s->asked;
+    memcpy(tag + 1, &s->asked, 8);
+    (void)rnc_node_request_path_ex(s->b.node, want, bp_peer(0), tag, 16, 0, s->b.now);
+    for (k = 0; k < 5; ++k) {
+      bp_step(&s->b, 2);
+      bp_drain_events(&s->b);
+    }
+    while ((got = read(s->healthy, buf, sizeof(buf))) > 0)
+      for (j = 0; j < got; ++j)
+        s->marks += buf[j] == 0x7e;
+    s->late += s->marks / 2u < s->asked + s->broadcasts;
+    slow_sink_read(s);
+  }
+}
+/* a packet to the far destination as a neighbour (or, with fd < 0, this node) sends it, `kind` in its first byte */
+static void slow_send(slow_rig *s, int fd, unsigned kind, uint32_t serial, unsigned size) {
+  rnc_packet p = {0};
+  p.flags = fd < 0 ? 0 : 0x50;
+  memcpy(p.destination, s->far.destination, 16);
+  if (fd >= 0)
+    memcpy(p.transport_id, s->b.id.hash, 16);
+  p.data_size = size;
+  p.data[0] = (uint8_t)kind;
+  memcpy(p.data + 1, &serial, 4);
+  if (fd >= 0)
+    bp_send_packet(fd, &p);
+  else
+    (void)rnc_node_send(s->b.node, &p, 1700000000, s->b.now);
+}
+/* a packet for every interface */
+static void slow_broadcast(slow_rig *s, unsigned i) {
+  rnc_packet p = {0};
+  p.flags = (uint8_t)(RNC_GROUP << 2);
+  memcpy(p.destination, s->b.destination, 16);
+  p.data_size = 400;
+  memcpy(p.data, &i, sizeof(i));
+  s->broadcasts += rnc_node_send(s->b.node, &p, 1700000000, s->b.now) == RNC_OK;
+}
+static rnc_host_status slow_status(slow_rig *s) {
+  rnc_host_status st;
+  CHECK(rnc_host_get_status(s->b.host, SLOW_ID, &st) == RNC_OK);
+  return st;
+}
+static void slow_close(slow_rig *s) {
+  close(s->healthy);
+  if (s->sink >= 0)
+    close(s->sink);
+  bp_free(&s->b);
+}
+/* five packets a second for an interface that cannot take them: the other interface gets everything it is sent, and
+ * at once, or `percent` of it */
+static void slow_flood(slow_rig *s, unsigned seconds, unsigned percent) {
+  uint64_t marks = s->marks, asked = s->asked, got, due;
+  unsigned i, late = s->late;
+  rnc_host_status st;
+  for (i = 0; i < seconds * 5u; ++i) {
+    slow_broadcast(s, i);
+    slow_run(s, 200);
+  }
+  got = (s->marks - marks) / 2u;
+  due = s->asked - asked + seconds * 5u;
+  if (got * 100u < due * percent)
+    fprintf(stderr, "the other interface got %llu of %llu packets\n", (unsigned long long)got, (unsigned long long)due);
+  CHECK(got * 100u >= due * percent);
+  CHECK(percent < 100u || s->late == late);
+  st = slow_status(s);
+  CHECK(st.online && st.dropped_packets > 0 && st.tx_stalled);
+}
+static int slow_pty(const char **name) {
+  int master = posix_openpt(O_RDWR | O_NOCTTY | O_NONBLOCK);
+  CHECK(master >= 0 && !grantpt(master) && !unlockpt(master));
+  *name = ptsname(master);
+  CHECK(*name);
+  return master;
+}
+static void slow_air_test(void) {
+  slow_rig s;
+  unsigned i;
+  slow_open(&s);
+  slow_udp(&s, 1200, RNC_MODE_FULL, 0);
+  slow_flood(&s, 120, 100);
+  CHECK(s.total >= 35); /* and the slow one is kept busy: 2.9 s for each packet */
+  /* it catches up, and nothing is dropped any more */
+  for (i = 0; i < 200 && slow_status(&s).queued_frames; ++i)
+    slow_run(&s, 1000);
+  CHECK(!slow_status(&s).queued_frames && !slow_status(&s).tx_stalled);
+  slow_close(&s);
+  puts("host slow interface tests passed");
+}
+/* devices: a radio that never says it is ready, a TNC likewise, and a serial line that is not read */
+static void slow_device_test(void) {
+  slow_rig s;
+  rnc_host_config cfg = {0};
+  radio_tap tap = {0};
+  unsigned i;
+  int line;
+  slow_open(&s);
+  cfg.kind = RNC_HOST_RNODE;
+  tap.master = slow_pty(&cfg.address);
+  cfg.serial_baud = 115200;
+  cfg.frequency = 915000000;
+  cfg.bandwidth = 125000;
+  cfg.tx_power = 10;
+  cfg.spreading_factor = 7;
+  cfg.coding_rate = 5;
+  cfg.flow_control = 1;
+  CHECK(rnc_host_add(s.b.host, SLOW_ID, &cfg) == RNC_OK);
+  for (i = 0; i < 300; ++i) {
+    bp_step(&s.b, 10);
+    radio_drain(&tap);
+  }
+  CHECK(slow_status(&s).radio_ready);
+  slow_flood(&s, 25, 100); /* shorter than the wait for a silent radio */
+  slow_close(&s);
+  close(tap.master);
+
+  slow_open(&s);
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.kind = RNC_HOST_KISS;
+  line = slow_pty(&cfg.address);
+  cfg.serial_baud = 9600;
+  cfg.flow_control = 1;
+  CHECK(rnc_host_add(s.b.host, SLOW_ID, &cfg) == RNC_OK);
+  slow_flood(&s, 60, 100); /* a packet goes out every five seconds, when the wait ends */
+  slow_close(&s);
+  close(line);
+
+  slow_open(&s);
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.kind = RNC_HOST_SERIAL;
+  line = slow_pty(&cfg.address);
+  cfg.serial_baud = 115200;
+  CHECK(rnc_host_add(s.b.host, SLOW_ID, &cfg) == RNC_OK);
+  slow_flood(&s, 60, 85); /* fast, so the node waits for it, a tenth of the time at the most */
+  CHECK(s.late);
+  slow_close(&s);
+  close(line);
+
+  slow_open(&s);
+  line = slow_pty(&cfg.address);
+  cfg.serial_baud = 9600;
+  CHECK(rnc_host_add(s.b.host, SLOW_ID, &cfg) == RNC_OK);
+  slow_flood(&s, 90, 100);
+  { /* the packet it was in the middle of is a minute old, and still sent to its end */
+    rnc_host_framer parser = {0};
+    unsigned frames = 0;
+    for (i = 0; i < 500; ++i) {
+      uint8_t bytes[512], decoded[RNC_IFAC_FRAME_MAX], command;
+      size_t size;
+      ssize_t k, got;
+      bp_step(&s.b, 10);
+      while ((got = read(line, bytes, sizeof(bytes))) > 0)
+        for (k = 0; k < got; ++k)
+          if (rnc_host_frame_feed(&parser, RNC_HOST_HDLC, bytes[k], &command, decoded, sizeof(decoded), &size) ==
+              RNC_OK) {
+            rnc_packet p;
+            CHECK(rnc_packet_decode(decoded, size, &p) == RNC_OK && p.data_size == 400);
+            ++frames;
+          }
+    }
+    CHECK(frames > 2 && frames == slow_status(&s).tx_packets && !slow_status(&s).queued_frames);
+  }
+  slow_close(&s);
+  close(line);
+  puts("host slow device tests passed");
+}
+/* a station says its call sign on time, however much it has to send */
+static void slow_callsign_test(void) {
+  slow_rig s;
+  rnc_host_config cfg = {0};
+  radio_tap tap = {0};
+  const uint8_t ready[] = {0xc0, 0x0f, 1, 0xc0};
+  unsigned i, answered = 0, at = 0;
+  slow_open(&s);
+  cfg.kind = RNC_HOST_RNODE;
+  tap.master = slow_pty(&cfg.address);
+  cfg.serial_baud = 115200;
+  cfg.frequency = 915000000;
+  cfg.bandwidth = 125000;
+  cfg.tx_power = 10;
+  cfg.spreading_factor = 7;
+  cfg.coding_rate = 5;
+  cfg.flow_control = 1;
+  cfg.id_callsign = "N0CALL";
+  cfg.id_interval = 100;
+  CHECK(rnc_host_add(s.b.host, SLOW_ID, &cfg) == RNC_OK);
+  for (i = 0; i < 300; ++i) {
+    bp_step(&s.b, 10);
+    radio_drain(&tap);
+  }
+  CHECK(slow_status(&s).radio_ready);
+  for (i = 0; i < 1100 && !at; ++i) { /* 110 s; a new packet waits whenever a place becomes free */
+    unsigned k;
+    char buf[8192];
+    for (k = 0; k < 20; ++k) {
+      slow_broadcast(&s, i * 20u + k);
+      bp_step(&s.b, 5);
+      bp_drain_events(&s.b);
+      while (read(s.healthy, buf, sizeof(buf)) > 0) {
+      }
+      radio_drain(&tap);
+      while (answered < tap.data_frames + tap.beacons) {
+        CHECK(write(tap.master, ready, sizeof(ready)) == (ssize_t)sizeof(ready));
+        ++answered;
+      }
+    }
+    if (tap.beacons)
+      at = i;
+  }
+  CHECK(tap.beacons == 1 && at >= 990 && at <= 1030); /* within two or three packets of its time */
+  CHECK(tap.data_frames > 100 && slow_status(&s).tx_stalled);
+  slow_close(&s);
+  close(tap.master);
+  puts("host slow interface call sign tests passed");
+}
+/* an interface that is not slow: what waits for its bit rate holds up the node a little, and nothing is lost on one
+ * that only has a nominal rate */
+static void slow_pace_test(void) {
+  slow_rig s;
+  uint64_t marks, asked;
+  unsigned i;
+  int peer;
+  slow_open(&s);
+  peer = bp_connect(&s.b, 0);
+  slow_udp(&s, 250000, RNC_MODE_FULL, 0);
+  marks = s.marks;
+  asked = s.asked;
+  for (i = 0; i < 2000; ++i) { /* 20 s at twice what it takes */
+    slow_send(&s, peer, 1, 2 * i + 1, 450);
+    if (i % 2)
+      slow_send(&s, peer, 1, 2 * i + 2, 450);
+    slow_run(&s, 10);
+  }
+  CHECK((s.marks - marks) / 2u * 100u >= (s.asked - asked) * 85u);
+  CHECK(slow_status(&s).dropped_packets && s.arrived[1] > 1000);
+  close(peer);
+  slow_close(&s);
+
+  slow_open(&s);
+  peer = bp_connect(&s.b, 0);
+  slow_udp(&s, 0, RNC_MODE_FULL, 0);
+  for (i = 0; i < 4000; ++i) { /* two packets a millisecond for a second: one goes out */
+    if (i < 1000) {
+      slow_send(&s, peer, 2, 2 * i + 1, 100);
+      slow_send(&s, peer, 2, 2 * i + 2, 100);
+    }
+    bp_step(&s.b, 1);
+    bp_drain_events(&s.b);
+    slow_sink_read(&s);
+  }
+  CHECK(!slow_status(&s).dropped_packets && s.arrived[2] == 2000 && !s.out_of_order);
+  close(peer);
+  slow_close(&s);
+  puts("host interface pace tests passed");
+}
+/* announces are spaced by the node, as configured, and never stop it */
+static unsigned slow_announce_run(unsigned mode, uint32_t cap, unsigned seconds) {
+  slow_rig s;
+  unsigned i;
+  uint64_t marks, asked;
+  slow_open(&s);
+  slow_udp(&s, 1200, mode, cap);
+  CHECK(!slow_status(&s).dropped_packets);
+  marks = s.marks;
+  asked = s.asked;
+  for (i = 0; i < 20; ++i) {
+    rnc_packet p = bp_announce(&s.b);
+    CHECK(rnc_node_input(s.b.node, bp_peer(0), &p, 1700000000, s.b.now) == RNC_OK);
+    slow_run(&s, 100);
+  }
+  slow_run(&s, seconds * 1000u);
+  CHECK((s.marks - marks) / 2u >= s.asked - asked);
+  CHECK(!slow_status(&s).dropped_packets);
+  i = s.announces;
+  slow_close(&s);
+  return i;
+}
+static void slow_announces_test(void) {
+  unsigned n;
+  /* an announce is some 180 bytes, 1.2 s on the air at 1200 bit/s: one a minute at 2 %, one in 6 s at 20 % */
+  n = slow_announce_run(RNC_MODE_FULL, 0, 130);
+  CHECK(n >= 2 && n <= 4);
+  n = slow_announce_run(RNC_MODE_FULL, 200, 130);
+  CHECK(n >= 20 && n <= 23);
+  n = slow_announce_run(RNC_MODE_INTERNAL, 0, 130); /* no spacing; some come late, held back as a new peer's */
+  CHECK(n >= 20);
+  puts("host slow interface announce tests passed");
+}
+/* the queue is shared by sender, and the senders take turns */
+static void slow_share_test(void) {
+  slow_rig s;
+  int flooder, other, quiet;
+  unsigned i, sent = 0;
+  uint32_t serial = 0, before;
+  slow_open(&s);
+  flooder = bp_connect(&s.b, 0);
+  other = bp_connect(&s.b, 0);
+  quiet = bp_connect(&s.b, 0);
+  slow_udp(&s, 1200, RNC_MODE_FULL, 0);
+  for (i = 0; i < 3000; ++i) { /* 5 minutes: 30 packets a second, 2 a second, one every ten seconds */
+    unsigned k;
+    for (k = 0; k < 3; ++k)
+      slow_send(&s, flooder, 1, ++serial, 400);
+    if (i % 5 == 0)
+      slow_send(&s, other, 2, ++serial, 400);
+    if (i % 100 == 50) {
+      slow_send(&s, quiet, 3, ++serial, 50);
+      ++sent;
+    }
+    slow_run(&s, 100);
+  }
+  slow_run(&s, 10000);
+  CHECK(sent == 30 && s.arrived[3] == sent);
+  /* the two that send more than there is room for get the same */
+  CHECK(s.arrived[1] >= 35 && s.arrived[2] >= 35);
+  CHECK(s.arrived[1] <= s.arrived[2] + 2 && s.arrived[2] <= s.arrived[1] + 2);
+  CHECK(!s.out_of_order);
+  /* what the node sends itself does not make room for the others, and has its turn like them (20 turns in a minute) */
+  slow_run(&s, 100000); /* nothing is left of the traffic so far */
+  CHECK(!slow_status(&s).queued_frames);
+  before = s.arrived[1];
+  for (i = 0; i < 20; ++i)
+    slow_send(&s, -1, 4, i + 1, 400);
+  for (i = 0; i < 600; ++i) {
+    slow_send(&s, flooder, 1, ++serial, 400);
+    slow_run(&s, 100);
+  }
+  before = s.arrived[1] - before;
+  CHECK(s.arrived[4] >= 8 && before >= 8 && s.arrived[4] <= before + 3 && before <= s.arrived[4] + 3);
+  CHECK(!s.out_of_order);
+  /* with its queue full of its own packets it gives none up */
+  for (i = 0; i < 400 && slow_status(&s).queued_frames; ++i)
+    slow_run(&s, 1000);
+  {
+    uint64_t dropped;
+    slow_run(&s, 5000); /* the last one has left the air */
+    dropped = slow_status(&s).dropped_packets;
+    for (i = 0; i < RNC_HOST_QUEUE_FRAMES + 1u; ++i) { /* the first is on its way at once */
+      slow_send(&s, -1, 5, i + 1, 20);
+      bp_step(&s.b, 2);
+    }
+    CHECK(slow_status(&s).dropped_packets == dropped && slow_status(&s).queued_frames == RNC_HOST_QUEUE_FRAMES);
+    for (i = 0; i < 5; ++i)
+      slow_send(&s, flooder, 1, ++serial, 400);
+    slow_run(&s, 100);
+    CHECK(slow_status(&s).dropped_packets == dropped + 5u);
+    slow_run(&s, 20000);
+    CHECK(s.arrived[5] == RNC_HOST_QUEUE_FRAMES + 1u);
+  }
+  close(flooder);
+  close(other);
+  close(quiet);
+  slow_close(&s);
+  /* the busiest sender loses its newest packets: those that waited longest still go out */
+  slow_open(&s);
+  flooder = bp_connect(&s.b, 0);
+  other = bp_connect(&s.b, 0);
+  slow_udp(&s, 1200, RNC_MODE_FULL, 0);
+  slow_run(&s, 5000); /* an announce has left the air */
+  for (i = 0; i < RNC_HOST_QUEUE_FRAMES + 1u; ++i) {
+    slow_send(&s, flooder, 1, i + 1, 200);
+    slow_run(&s, 10);
+  }
+  CHECK(slow_status(&s).queued_frames == RNC_HOST_QUEUE_FRAMES && !slow_status(&s).dropped_packets);
+  for (i = 0; i < 5; ++i) {
+    slow_send(&s, other, 2, i + 1, 200);
+    slow_run(&s, 10);
+  }
+  CHECK(slow_status(&s).queued_frames == RNC_HOST_QUEUE_FRAMES && slow_status(&s).dropped_packets == 5);
+  slow_run(&s, 100000);
+  CHECK(s.arrived[2] == 5 && s.arrived[1] == RNC_HOST_QUEUE_FRAMES + 1u - 5u && s.last[1] == s.arrived[1]);
+  close(flooder);
+  close(other);
+  slow_close(&s);
+  puts("host slow interface sharing tests passed");
+}
+/* a packet that has waited a minute is not sent */
+static void slow_old_test(void) {
+  slow_rig s;
+  unsigned i;
+  slow_open(&s);
+  slow_udp(&s, 1200, RNC_MODE_FULL, 0);
+  for (i = 0; i < 30; ++i)
+    slow_send(&s, -1, 1, i + 1, 400);
+  slow_run(&s, 120000); /* 30 packets need 84 s */
+  CHECK(!slow_status(&s).queued_frames);
+  CHECK(s.arrived[1] >= 20 && s.arrived[1] <= 23 && s.last[1] == s.arrived[1]); /* the first ones */
+  CHECK(slow_status(&s).dropped_packets == 30u - s.arrived[1]);
+  slow_close(&s);
+  /* at 100 bit/s a full packet takes 40 s: the limit is the time of four of them */
+  slow_open(&s);
+  slow_udp(&s, 100, RNC_MODE_FULL, 0);
+  for (i = 0; i < 4; ++i)
+    slow_send(&s, -1, 1, i + 1, 450);
+  slow_run(&s, 200000);
+  CHECK(s.arrived[1] == 4);
+  slow_close(&s);
+  puts("host slow interface age tests passed");
+}
+/* Transfers between two hosts over UDP interfaces with the given bit rate. What one sends reaches the other after its
+ * time on the air, as on a radio: the packets go to sockets of the test, which pass them on then. */
+typedef struct air_way {
+  int fd;
+  struct sockaddr_in to;
+  uint64_t busy_until;
+  struct {
+    uint64_t due;
+    size_t size;
+    uint8_t data[RNC_MAX_MTU];
+  } packet[64];
+  size_t head, count;
+} air_way;
+static void air_pass(air_way *a, uint32_t bitrate, uint64_t now) {
+  ssize_t got;
+  while (a->count < 64u) {
+    size_t at = (a->head + a->count) % 64u;
+    got = recv(a->fd, a->packet[at].data, sizeof(a->packet[at].data), MSG_DONTWAIT);
+    if (got <= 0)
+      break;
+    a->busy_until = (a->busy_until > now ? a->busy_until : now) + (uint64_t)got * 8000u / bitrate + 1u;
+    a->packet[at].due = a->busy_until;
+    a->packet[at].size = (size_t)got;
+    ++a->count;
+  }
+  while (a->count && a->packet[a->head].due <= now) {
+    CHECK(sendto(a->fd, a->packet[a->head].data, a->packet[a->head].size, 0, (struct sockaddr *)&a->to,
+                 sizeof(a->to)) == (ssize_t)a->packet[a->head].size);
+    a->head = (a->head + 1u) % 64u;
+    --a->count;
+  }
+}
+typedef struct transfer_end {
+  rnc_node *node;
+  rnc_host *host;
+  rnc_identity id;
+  unsigned seed, got;
+} transfer_end;
+static rnc_result transfer_received(void *context, const uint8_t *who, const uint8_t *name, size_t name_size,
+                                    const uint8_t *data, size_t size) {
+  size_t i;
+  (void)who;
+  CHECK(name_size == 1);
+  for (i = 0; i < size; ++i)
+    CHECK(data[i] == (uint8_t)((i * 7919u >> 3) + name[0]));
+  ++((transfer_end *)context)->got;
+  return RNC_OK;
+}
+static unsigned transfer_run(uint32_t bitrate, unsigned files, size_t size, unsigned limit_s) {
+  transfer_end e[2];
+  rnc_transfer_config tc = {0};
+  rnc_transfer_listener *listener;
+  rnc_transfer_client *client;
+  rnc_host_status st;
+  rnc_packet announce;
+  uint8_t destination[16], *data = malloc(size);
+  uint16_t port[2];
+  static air_way way[2];
+  uint64_t now = 1000, began;
+  unsigned i, k, done = 0;
+  CHECK(data);
+  memset(e, 0, sizeof(e));
+  memset(way, 0, sizeof(way));
+  for (i = 0; i < 2; ++i) { /* two free ports */
+    struct sockaddr_in a = {0};
+    socklen_t n = sizeof(a);
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(fd >= 0 && !bind(fd, (struct sockaddr *)&a, n) && !getsockname(fd, (struct sockaddr *)&a, &n));
+    port[i] = ntohs(a.sin_port);
+    close(fd);
+  }
+  for (i = 0; i < 2; ++i) {
+    rnc_host_config cfg = {0};
+    e[i].seed = 11u + i;
+    CHECK(rnc_identity_generate(&e[i].id, random_bytes, &e[i].seed) == RNC_OK);
+    e[i].node = rnc_node_new(&e[i].id, 0, random_bytes, &e[i].seed);
+    e[i].host = e[i].node ? rnc_host_new(e[i].node) : NULL;
+    CHECK(e[i].host);
+    cfg.kind = RNC_HOST_UDP;
+    cfg.address = cfg.target = "127.0.0.1";
+    cfg.port = port[i];
+    {
+      struct sockaddr_in a = {0};
+      socklen_t n = sizeof(a);
+      a.sin_family = AF_INET;
+      a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      way[i].fd = socket(AF_INET, SOCK_DGRAM, 0);
+      CHECK(way[i].fd >= 0 && !bind(way[i].fd, (struct sockaddr *)&a, n) &&
+            !getsockname(way[i].fd, (struct sockaddr *)&a, &n));
+      cfg.target_port = ntohs(a.sin_port);
+      way[i].to = a;
+      way[i].to.sin_port = htons(port[!i]);
+    }
+    cfg.bitrate = bitrate;
+    CHECK(rnc_host_add(e[i].host, 1, &cfg) == RNC_OK);
+  }
+  CHECK(rnc_node_add_destination(e[1].node, &e[1].id, "rncp.receive", NULL, 0, destination) == RNC_OK);
+  tc.allow_all = 1;
+  tc.received = transfer_received;
+  tc.context = &e[1];
+  listener = rnc_transfer_listener_new(e[1].node, &e[1].id, destination, &tc, random_bytes, &e[1].seed);
+  client = rnc_transfer_client_new(e[0].node, 1u << 20, random_bytes, &e[0].seed);
+  CHECK(listener && client);
+  CHECK(rnc_announce_create(&e[1].id, "rncp.receive", NULL, 0, 1700000000, random_bytes, &e[1].seed, &announce) ==
+            RNC_OK &&
+        rnc_node_input(e[0].node, 1, &announce, 1700000000, now) == RNC_OK);
+  rnc_transfer_client_set_compression(client, 0);
+  for (k = 0; k < files; ++k) {
+    uint8_t name = (uint8_t)('a' + k);
+    for (i = 0; i < size; ++i)
+      data[i] = (uint8_t)((i * 7919u >> 3) + name);
+    CHECK(rnc_transfer_send(client, destination, &e[0].id, &name, 1, data, size, k + 1u, limit_s * 1000u, 1700000000,
+                            now) == RNC_OK);
+  }
+  for (began = now; done < files && now < began + limit_s * 1000u + 1000u; now += 5) {
+    rnc_transfer_result result;
+    for (i = 0; i < 2; ++i) {
+      rnc_host_event ev;
+      air_pass(&way[i], bitrate, now);
+      CHECK(rnc_host_step(e[i].host, 0, 1700000000, now) == RNC_OK);
+      while (rnc_host_poll(e[i].host, &ev) == RNC_OK)
+        if (ev.type == RNC_HOST_NODE)
+          (void)(i ? rnc_transfer_listener_input(listener, &ev.node, 1700000000, now)
+                   : rnc_transfer_client_input(client, &ev.node, 1700000000, now));
+    }
+    (void)rnc_transfer_listener_tick(listener, 1700000000, now);
+    (void)rnc_transfer_client_tick(client, 1700000000, now);
+    while (rnc_transfer_client_poll(client, &result, NULL, 0) == RNC_OK) {
+      CHECK(result.status == RNC_TRANSFER_DONE);
+      ++done;
+    }
+  }
+  CHECK(done == files && e[1].got == files);
+  CHECK(rnc_host_get_status(e[0].host, 1, &st) == RNC_OK);
+  k = (unsigned)((now - began) / 1000u);
+  printf("%u file(s) of %u bytes at %u bit/s: %u s, %u packets sent, %u dropped\n", files, (unsigned)size,
+         (unsigned)bitrate, k, (unsigned)st.tx_packets, (unsigned)st.dropped_packets);
+  free(data);
+  rnc_transfer_listener_free(listener);
+  rnc_transfer_client_free(client);
+  for (i = 0; i < 2; ++i) {
+    rnc_host_free(e[i].host);
+    rnc_node_free(e[i].node);
+    rnc_identity_clear(&e[i].id);
+    close(way[i].fd);
+  }
+  return k;
+}
+/* Parts are dropped when more is under way than the queue holds; the receiver asks for them again. The bounds are a
+ * half more than it took when this was written, which was no longer than when the node waited for the queue. */
+static void slow_transfer_test(void) {
+  CHECK(transfer_run(1200, 1, 8000, 600) < 130);
+  CHECK(transfer_run(1200, 3, 8000, 900) < 700);
+  CHECK(transfer_run(5469, 4, 12000, 900) < 170);
+  CHECK(transfer_run(115200, 3, 300000, 600) < 130);
+  CHECK(transfer_run(250000, 3, 300000, 300) < 75);
+  puts("host slow transfer tests passed");
+}
 static void ax25_test(void) {
   int master = posix_openpt(O_RDWR | O_NOCTTY | O_NONBLOCK);
   uint8_t key[64] = {0}, ready[RNC_HOST_FRAME_MAX], header[16];
@@ -2148,6 +2775,50 @@ static int accept_within(rnc_host *host, int listener, uint64_t *now,
       return fd;
   }
   return -1;
+}
+/* An interface told to refuse this machine does not connect to a name that leads here, now or at a later lookup;
+ * one that was not told does. */
+static void refuse_local_test(void) {
+  uint8_t key[64] = {0};
+  unsigned rng = 0;
+  uint16_t port = 0;
+  uint64_t now = 1000;
+  rnc_identity id;
+  rnc_node *node;
+  rnc_host *host;
+  rnc_host_status st;
+  rnc_host_config cfg = {0};
+  struct addrinfo hints = {0}, *found = NULL;
+  int listener, accepted, refuse;
+  hints.ai_socktype = SOCK_STREAM;
+  CHECK(!getaddrinfo("localhost", "1", &hints, &found) && found);
+  listener = tcp_listener(found->ai_family, &port); /* where a connection to the name arrives */
+  freeaddrinfo(found);
+  CHECK(listener >= 0 && rnc_identity_from_private(&id, key) == RNC_OK);
+  CHECK((node = rnc_node_new(&id, 0, random_bytes, &rng)) != NULL);
+  cfg.kind = RNC_HOST_TCP_CONNECT;
+  cfg.address = "localhost";
+  cfg.port = port;
+  cfg.reconnect_wait_ms = 50;
+  for (refuse = 0; refuse < 2; ++refuse) {
+    host = rnc_host_new(node);
+    CHECK(host && rnc_host_refuse_local(host, 1) == RNC_STATE);
+    CHECK(rnc_host_add(host, 1, &cfg) == RNC_OK);
+    if (refuse)
+      CHECK(rnc_host_refuse_local(host, 1) == RNC_OK);
+    accepted = accept_within(host, listener, &now, 100);
+    CHECK((accepted >= 0) == !refuse);
+    CHECK(rnc_host_get_status(host, 1, &st) == RNC_OK);
+    if (refuse)
+      CHECK(!st.online && st.last_errno == EACCES);
+    else
+      close(accepted);
+    rnc_host_free(host);
+  }
+  CHECK(rnc_host_refuse_local(NULL, 1) == RNC_INVALID);
+  close(listener);
+  rnc_node_free(node);
+  puts("host refuse local tests passed");
 }
 /* A client added before the first step, on a clock far from zero (a real
  * monotonic clock), must connect at once, not after a reconnect wait. */
@@ -2766,6 +3437,24 @@ int main(int argc, char **argv) {
     stuck_stream_test(0);
   else if (!strcmp(argv[1], "slow_reader"))
     slow_reader_test(0);
+  else if (!strcmp(argv[1], "refuse_local"))
+    refuse_local_test();
+  else if (!strcmp(argv[1], "slow_air"))
+    slow_air_test();
+  else if (!strcmp(argv[1], "slow_device"))
+    slow_device_test();
+  else if (!strcmp(argv[1], "slow_callsign"))
+    slow_callsign_test();
+  else if (!strcmp(argv[1], "slow_pace"))
+    slow_pace_test();
+  else if (!strcmp(argv[1], "slow_announces"))
+    slow_announces_test();
+  else if (!strcmp(argv[1], "slow_share"))
+    slow_share_test();
+  else if (!strcmp(argv[1], "slow_transfer"))
+    slow_transfer_test();
+  else if (!strcmp(argv[1], "slow_old"))
+    slow_old_test();
   else if (!strcmp(argv[1], "slow_outgoing"))
     slow_reader_test(1);
   else if (!strcmp(argv[1], "stuck_outgoing"))

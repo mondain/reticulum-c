@@ -174,6 +174,116 @@ static void input_class(void) {
   rnc_node_free(n);
   rnc_node_free(router);
 }
+/* Which interface's packet made the node send something: what a host shares a full queue by. */
+static uint32_t source_of(rnc_node *n, uint32_t iface, rnc_packet *out) {
+  rnc_node_event e;
+  while (rnc_node_poll(n, &e) == RNC_OK)
+    if (e.type == RNC_NODE_SEND && e.interface_id == iface) {
+      uint32_t source = rnc_node_event_source(n);
+      if (out)
+        *out = e.packet;
+      discard(n);
+      return source;
+    }
+  CHECK(0);
+  return 0;
+}
+static void event_source(void) {
+  rnc_identity src = identity(), self = identity();
+  rnc_node *n = rnc_node_new(&self, 1, rng, NULL);
+  rnc_packet a, data = {0}, plain = {0}, request;
+  uint8_t own[16], unknown[16] = {5}, tag[16] = {9};
+  uint64_t now;
+  unsigned i, released = 0;
+  CHECK(n && rnc_node_event_source(NULL) == 0 && rnc_node_event_source(n) == 0);
+  for (i = 1; i <= 3; i++)
+    CHECK(rnc_node_add_interface(n, i, 1000000) == RNC_OK);
+  CHECK(rnc_announce_create(&src, "source.test", NULL, 0, 1000, rng, NULL, &a) == RNC_OK);
+  CHECK(rnc_node_input(n, 1, &a, 1002, 10) == RNC_OK);
+  discard(n);
+  /* the announce is passed on by the node's schedule */
+  for (now = 20; now < 40000 && !released; now += 50) {
+    rnc_node_event e;
+    CHECK(rnc_node_tick(n, 1002, now) == RNC_OK);
+    while (rnc_node_poll(n, &e) == RNC_OK)
+      if (e.type == RNC_NODE_SEND && (e.packet.flags & 3u) == RNC_ANNOUNCE) {
+        CHECK(rnc_node_event_source(n) == RNC_NODE_SOURCE_SCHEDULE);
+        released = 1;
+      }
+  }
+  CHECK(released);
+  /* right after that, without a packet in between */
+  {
+    rnc_packet b;
+    rnc_identity late = identity();
+    CHECK(rnc_announce_create(&late, "source.late", NULL, 0, 1000, rng, NULL, &b) == RNC_OK);
+    CHECK(rnc_node_input(n, 1, &b, 1002, now) == RNC_OK);
+    discard(n);
+    for (released = 0; !released;) {
+      rnc_node_event e;
+      CHECK(rnc_node_tick(n, 1002, now += 50) == RNC_OK);
+      while (rnc_node_poll(n, &e) == RNC_OK)
+        released |= e.type == RNC_NODE_SEND;
+    }
+    CHECK(rnc_node_request_path(n, unknown, now) == RNC_OK && source_of(n, 2, NULL) == 0);
+    rnc_identity_clear(&late);
+  }
+  /* data, and a path request, that came in on 2 and 3 */
+  data.flags = 0x50;
+  memcpy(data.transport_id, self.hash, 16);
+  memcpy(data.destination, a.destination, 16);
+  data.data_size = 40;
+  CHECK(rnc_node_input(n, 2, &data, 1002, now) == RNC_OK && source_of(n, 1, NULL) == 2);
+  data.data[0] = 1;
+  CHECK(rnc_node_input(n, 3, &data, 1002, now) == RNC_OK);
+  /* what the node sends after that is its own */
+  plain.flags = 8;
+  plain.data_size = 1;
+  CHECK(rnc_node_send(n, &plain, 1002, now) == RNC_OK);
+  {
+    rnc_node_event e;
+    unsigned relayed = 0, mine = 0;
+    while (rnc_node_poll(n, &e) == RNC_OK) {
+      if (e.type != RNC_NODE_SEND)
+        continue;
+      if (e.packet.data_size == 40) {
+        CHECK(e.interface_id == 1 && rnc_node_event_source(n) == 3);
+        relayed++;
+      } else {
+        CHECK(rnc_node_event_source(n) == 0);
+        mine++;
+      }
+    }
+    CHECK(relayed == 1 && mine == 3);
+  }
+  CHECK(rnc_node_request_path(n, unknown, now) == RNC_OK && source_of(n, 1, NULL) == 0);
+  /* a packet for the node itself: the proof goes back on account of the one who sent it */
+  CHECK(rnc_node_add_destination(n, &self, "source.own", NULL, 0, own) == RNC_OK);
+  {
+    rnc_node_event e;
+    unsigned local = 0;
+    memset(&data, 0, sizeof(data));
+    memcpy(data.destination, own, 16);
+    data.data_size = 1;
+    CHECK(rnc_node_input(n, 3, &data, 1002, now) == RNC_OK);
+    while (rnc_node_poll(n, &e) == RNC_OK) {
+      CHECK(rnc_node_event_source(n) == 3);
+      local += e.type == RNC_NODE_LOCAL;
+    }
+    CHECK(local == 1);
+  }
+  /* an answer that several requests wait for, whoever brings it */
+  CHECK(rnc_path_request_create(own, NULL, tag, 16, &request) == RNC_OK);
+  CHECK(rnc_node_input(n, 2, &request, 1002, now) == RNC_OK);
+  CHECK(rnc_node_tick(n, 1002, now += 5000) == RNC_OK && source_of(n, 2, NULL) == RNC_NODE_SOURCE_SCHEDULE);
+  /* a refused packet leaves nothing behind */
+  data.hops = 127;
+  CHECK(rnc_node_input(n, 3, &data, 1002, now) == RNC_PROTOCOL);
+  CHECK(rnc_node_request_path(n, unknown, now) == RNC_OK && source_of(n, 2, NULL) == 0);
+  rnc_node_free(n);
+  rnc_identity_clear(&src);
+  rnc_identity_clear(&self);
+}
 /* A flood of new announces and of path requests is seen as a burst, and the announces as held. */
 static void ingress_state(void) {
   rnc_identity self = identity();
@@ -1594,6 +1704,8 @@ int main(int argc, char **argv) {
     internal_full_events();
   else if (!strcmp(argv[1], "ingress_state"))
     ingress_state();
+  else if (!strcmp(argv[1], "event_source"))
+    event_source();
   else if (!strcmp(argv[1], "input_class"))
     input_class();
   else if (!strcmp(argv[1], "routing"))

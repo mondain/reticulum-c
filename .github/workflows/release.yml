@@ -64,7 +64,7 @@ jobs:
       - name: Build, test and package
         run: >-
           docker run --rm --platform ${{ matrix.platform }} -e GITHUB_SHA
-          -v "$PWD":/src:ro -v "$PWD/out":/out alpine:3.20
+          -v "$PWD":/src:ro -v "$PWD/out":/out alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
           sh /src/.github/scripts/release-build.sh ${{ matrix.target }} "$VERSION" /out '${{ matrix.skip }}'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -107,11 +107,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.platformio
-          key: platformio-${{ matrix.group }}-${{ hashFiles('mcu/build-platformio.sh', 'mcu/platformio/platformio.ini', 'mcu/platformio/boards/*.json') }}
-          restore-keys: platformio-${{ matrix.group }}-
+      # No cache: what is published is built from freshly downloaded packages.
       - name: Build
         run: |
           sudo apt-get update && sudo apt-get install -y python3-venv
