@@ -1,11 +1,21 @@
 // Bluetooth LE Nordic UART transport on ESP32 / ESP32-S3 (NimBLE-Arduino). See ble_mode.h.
 // Nothing the host sends is accepted, and nothing is sent, until the link is encrypted and
-// authenticated with the operator's PIN (static passkey, MITM).
+// authenticated with the operator's PIN. Only LE Secure Connections: the build leaves the older
+// pairing out (MYNEWT_VAL_BLE_SM_LEGACY=0 in platformio.ini).
 #include "ble_mode.h"
 
 #if RNC_HAVE_BLE && defined(ARDUINO_ARCH_ESP32)
 #include <Arduino.h>
 #include <NimBLEDevice.h>
+#include <Preferences.h>
+#include <esp_random.h>
+#include <nvs.h>
+
+#include "rnc_ble_guard.h"
+
+#if MYNEWT_VAL(BLE_SM_LEGACY)
+#error "the PIN needs LE Secure Connections: build with -DMYNEWT_VAL_BLE_SM_LEGACY=0"
+#endif
 
 #define NUS_SERVICE "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
 #define NUS_RX "6E400002-B5A3-F393-E0A9-E50E24DCCA9E" // the central writes here
@@ -15,6 +25,8 @@ static NimBLECharacteristic *g_tx = NULL;
 static volatile bool g_on = false; // the service has started
 static volatile bool g_connected = false;
 static volatile bool g_secure = false; // encrypted and authenticated (the PIN was used)
+static uint16_t g_handle = BLE_HS_CONN_HANDLE_NONE;
+static rnc_ble_guard g_guard;
 static uint8_t g_ring[1024];
 static volatile uint16_t g_head = 0, g_tail = 0; // written by the NimBLE task, read by ours
 static portMUX_TYPE g_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -31,6 +43,53 @@ static void ring_push(const uint8_t *data, size_t size) {
   portEXIT_CRITICAL(&g_mux);
 }
 
+#define GUARD_NAMESPACE "rnc_ble"
+#define GUARD_KEY "state"
+// NimBLE-Arduino asks onPassKeyRequest for the code only while its own one has this value.
+#define ASK_FOR_THE_CODE 123456u
+
+static size_t guard_read(uint8_t *record, size_t size) {
+  Preferences prefs;
+  if (!prefs.begin(GUARD_NAMESPACE, true))
+    return 0;
+  size_t n = prefs.getBytes(GUARD_KEY, record, size);
+  prefs.end();
+  return n;
+}
+
+static bool guard_write(void) {
+  uint8_t record[RNC_BLE_GUARD_BYTES];
+  Preferences prefs;
+  g_guard.changed = 0; // first: a change during the write is written the next time
+  rnc_ble_guard_store(&g_guard, record);
+  if (!prefs.begin(GUARD_NAMESPACE, false))
+    return false;
+  size_t n = prefs.putBytes(GUARD_KEY, record, sizeof(record));
+  prefs.end();
+  return n == sizeof(record);
+}
+
+static bool erase_namespace(const char *name) {
+  nvs_handle_t handle;
+  if (nvs_open(name, NVS_READWRITE, &handle) != ESP_OK)
+    return false;
+  bool ok = nvs_erase_all(handle) == ESP_OK && nvs_commit(handle) == ESP_OK;
+  nvs_close(handle);
+  return ok;
+}
+
+bool rnc_ble_pairing_open(void) { return g_on && rnc_ble_guard_open(&g_guard); }
+
+void rnc_ble_poll(void) {
+  if (g_on && g_guard.changed)
+    (void)guard_write();
+}
+
+bool rnc_ble_forget(void) {
+  bool keys = erase_namespace("nimble_bond"); // NimBLE's own; it is not running now
+  return erase_namespace(GUARD_NAMESPACE) && keys;
+}
+
 class RxCallbacks : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic *characteristic) override {
     if (!g_secure)
@@ -44,6 +103,8 @@ class ServerCallbacks : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer *, ble_gap_conn_desc *desc) override {
     g_connected = true;
     g_secure = false;
+    g_handle = desc->conn_handle;
+    rnc_ble_guard_connected(&g_guard);
     NimBLEDevice::startSecurity(desc->conn_handle); // ask for pairing at once
   }
   void onDisconnect(NimBLEServer *) override {
@@ -54,8 +115,16 @@ class ServerCallbacks : public NimBLEServerCallbacks {
     portEXIT_CRITICAL(&g_mux);
     NimBLEDevice::startAdvertising();
   }
+  // The code of a pairing that has begun: the PIN, or a random one that is shown nowhere.
+  uint32_t onPassKeyRequest() override {
+    if (rnc_ble_guard_begin(&g_guard))
+      return (uint32_t)atol(g_guard.pin);
+    NimBLEDevice::getServer()->disconnect(g_handle);
+    return esp_random() % 1000000u;
+  }
   void onAuthenticationComplete(ble_gap_conn_desc *desc) override {
-    g_secure = desc->sec_state.encrypted && desc->sec_state.authenticated;
+    g_secure = rnc_ble_guard_end(&g_guard, desc->sec_state.encrypted && desc->sec_state.authenticated &&
+                                               desc->sec_state.key_size == 16);
     if (!g_secure)
       NimBLEDevice::getServer()->disconnect(desc->conn_handle);
   }
@@ -117,7 +186,14 @@ bool rnc_ble_start(const rnc_mcu_cfg *cfg) {
   NimBLEDevice::setMTU(247);
   NimBLEDevice::setSecurityAuth(true, true, true);              // bonding, MITM, secure connections
   NimBLEDevice::setSecurityIOCap(BLE_HS_IO_DISPLAY_ONLY);      // the PIN is the operator's, shown elsewhere
-  NimBLEDevice::setSecurityPasskey((uint32_t)atol(cfg->ble_pin));
+  NimBLEDevice::setSecurityPasskey(ASK_FOR_THE_CODE);
+  uint8_t record[RNC_BLE_GUARD_BYTES];
+  if (rnc_ble_guard_load(&g_guard, cfg->ble_pin, record, guard_read(record, sizeof(record))))
+    NimBLEDevice::deleteAllBonds(); // another PIN, or older firmware: everybody pairs again
+  if (!guard_write()) {             // attempts could not be counted over a restart
+    NimBLEDevice::deinit(true);
+    return false;
+  }
   NimBLEServer *server = NimBLEDevice::createServer();
   server->setCallbacks(new ServerCallbacks());
   NimBLEService *service = server->createService(NUS_SERVICE);

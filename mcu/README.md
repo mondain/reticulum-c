@@ -230,7 +230,7 @@ reached through such nodes.
 
 Bluetooth LE (all PlatformIO boards): in rnode mode the board can also be
 driven over Bluetooth, as a stock RNode is. It is off, and does not advertise, until you
-set a six digit PIN: `set ble.pin 123456` (console or the setup tools; it is never printed,
+set a six digit PIN of your own choice: `set ble.pin NNNNNN` (console or the setup tools; it is never printed,
 get shows only (set) or (empty), and an empty value turns Bluetooth off again). The board
 then advertises as "RNode XXXX" (XXXX: the last 16 bits of its address) with the Nordic UART
 service; a phone or computer pairs with the PIN (passkey entry) and uses the same KISS
@@ -238,9 +238,19 @@ stream over the two UART characteristics. Without pairing there is no access: no
 cannot be enabled and writes are refused. USB keeps working alongside; the module answers
 the transport that last sent bytes. nRF52840 boards use the Adafruit Bluefruit stack; the ESP32
 and ESP32-S3 boards use NimBLE-Arduino (pinned in platformio.ini; it adds about 5 percent of
-a 3.3 MB flash partition, and on the boards with a 1.3 MB partition the image is now 86
-percent full on the T-Beam v1.0/1.1 and 74 percent on the T3-S3). On ESP32 the link must be
+a 3.3 MB flash partition, and on the boards with a 1.3 MB partition the image is now 88
+percent full on the T-Beam v1.0/1.1 and 76 percent on the T3-S3). On ESP32 the link must be
 authenticated before any byte is accepted or sent.
+
+A PIN pairs one device. A code that stays the same is only safe once: every failed attempt
+tells the other side a part of it, and who records a successful pairing can work it out. So
+after one device has paired, or after three attempts, the PIN is used up (also over a restart)
+and the screen no longer shows it. The paired device keeps connecting. To pair another
+device, or again after too many attempts, set a different PIN; that forgets the device
+paired before. An empty PIN turns Bluetooth off and forgets it too. Only LE
+Secure Connections (Bluetooth 4.2 and later) is accepted, and only from a device on which the
+PIN can be typed. After an update from firmware 0.10.1 or older a device has to be removed in the
+phone's or computer's Bluetooth settings and paired again once, with the PIN that is set.
 
 Not included: stock RNode EEPROM provisioning, signing and firmware-update flows
 (rnodeconf cannot flash or provision this firmware), battery and temperature reports. The generic ESP-IDF image has no Bluetooth or radio selection and ignores this mode.
@@ -250,7 +260,7 @@ OLED). These three boards draw a
 status page: name and version, the phase (setup or running), radio on or off, frequency and
 transmit power, bandwidth, spreading factor and coding rate, RSSI and SNR of the last packet,
 packet counts and airtime used, the link (USB, Bluetooth or none) and, only while it is
-needed, the Bluetooth PIN. The PIN row appears only when a PIN is set (ble.pin) and Bluetooth
+needed, the Bluetooth PIN. The PIN row appears only when a PIN is set (ble.pin) and not used up, and Bluetooth
 is advertising or connected but not yet secured; it is hidden while off, once the link is
 encrypted and whenever no PIN is set. The screen only reads the node's state, runs as a
 low priority task, and a screen that fails to start never affects the radio, USB or
@@ -331,7 +341,13 @@ Bluetooth evidence (T-Echo, 2026-11-14): from a Linux PC (BlueZ) the board adver
 DETECT and the version request to the UART characteristic returned c0 08 46 c0 c0 50 01 4a c0
 (detect OK, firmware 1.74) as notifications. Unpaired, notifications stayed off and a write
 request was refused. The ESP32 Bluetooth transport was only compiled (all five ESP32
-environments), never run on hardware.
+environments), not run on hardware then. This was with the older pairing method.
+Secure Connections (T-Beam Supreme and XIAO nRF52840 Wio-SX1262, 2026-12-31, the first run of the ESP32
+transport on a board), from a Linux PC (BlueZ): on both, pairing with the PIN and DETECT over the UART
+characteristics worked, also after a restart of the board; refused were the same PIN a second time, the right
+PIN after three wrong ones (also after a restart), a device that cannot type a PIN, and the paired PC after
+another PIN was set. On the XIAO the PC was also refused after the PIN was cleared and the same one set
+again. NOT verified: phones with this pairing.
 Sideband (Android), T-Echo, 2026-11-15: after pairing the phone with the PIN in Android's
 Bluetooth settings, Sideband connected over BLE once "Connect using Bluetooth" and "Device
 requires BLE" were on and Sideband was restarted (its "Bluetooth" without BLE is classic

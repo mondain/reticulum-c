@@ -7,6 +7,7 @@
 // after boot. The nRF52 boards have no Wi-Fi, so the other keys (mode, ssid, ...) are accepted
 // by the console but unused. Provisioning has bench evidence on T-Echo; the
 // other nRF52 board ports have build/model coverage only.
+#include "ble_mode.h"
 #include "wifi_mode.h"
 
 #if defined(NRF52840_XXAA) || defined(ARDUINO_ARCH_NRF52)
@@ -51,7 +52,7 @@ static void load_ble_pin(rnc_mcu_cfg *cfg) {
 static bool save_ble_pin(const rnc_mcu_cfg *cfg) {
   if (!cfg->ble_pin[0]) {
     InternalFS.remove(BLE_FILE);
-    return true;
+    return rnc_ble_forget();
   }
   InternalFS.remove(BLE_TEMP);
   File file(InternalFS);
