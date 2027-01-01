@@ -119,6 +119,7 @@ typedef struct node_route {
   rnc_route route;
   rnc_packet packet;
   uint64_t used_ms; /* when the route was last heard (announced) or used: eviction order */
+  int away;         /* not in use while its interface is away, and kept for its return */
 } node_route;
 typedef struct node_tunnel_path {
   int used;
@@ -347,6 +348,19 @@ static node_route *route_find(rnc_node *n, const uint8_t address[16],
       return &n->routes[i];
     }
   return NULL;
+}
+/* A place for a new route that costs no route in use: a free one, else that of an interface that is away. */
+static node_route *route_place(rnc_node *n, uint64_t now) {
+  node_route *away = NULL;
+  size_t i;
+  for (i = 0; i < RNC_NODE_ROUTES; i++) {
+    node_route *r = &n->routes[i];
+    if ((!r->used && !r->away) || r->route.expires_ms <= now)
+      return r;
+    if (r->away && (!away || r->used_ms < away->used_ms))
+      away = r;
+  }
+  return away;
 }
 static node_destination *destination_find(rnc_node *n,
                                           const uint8_t address[16]) {
@@ -633,6 +647,27 @@ void rnc_node_free(rnc_node *n) {
     free(n);
   }
 }
+/* The interface is back: its routes are used again. Where the destination was heard by another interface meanwhile the
+ * later announce decides, and for the same announce the route that was there first, as if it had never been away. */
+static void routes_return(rnc_node *n, uint32_t id) {
+  size_t i, k;
+  for (i = 0; i < RNC_NODE_ROUTES; i++) {
+    node_route *back = &n->routes[i];
+    if (!back->away || back->route.interface_id != id)
+      continue;
+    back->away = 0;
+    back->used = 1;
+    for (k = 0; k < RNC_NODE_ROUTES; k++) {
+      node_route *other = &n->routes[k];
+      if (other == back || !other->used || !same(other->route.destination, back->route.destination))
+        continue;
+      if (other->route.expires_ms > n->now && other->route.announced_at > back->route.announced_at)
+        back->used = 0;
+      else
+        other->used = 0;
+    }
+  }
+}
 rnc_result rnc_node_add_interface(rnc_node *n, uint32_t id, uint32_t bitrate) {
   size_t i;
   if (!n || !id || !bitrate)
@@ -662,6 +697,7 @@ rnc_result rnc_node_add_interface(rnc_node *n, uint32_t id, uint32_t bitrate) {
       n->interfaces[i].tunnel_sent = n->interfaces[i].synthesis_received = 0;
       n->interfaces[i].plain_synthesis = n->interfaces[i].has_reply_hash = 0;
       memset(&n->interfaces[i].peer, 0, sizeof(n->interfaces[i].peer));
+      routes_return(n, id);
       return RNC_OK;
     }
   return RNC_NO_SPACE;
@@ -720,24 +756,26 @@ rnc_result rnc_node_interface_policy(rnc_node *n, uint32_t id,
   return RNC_OK;
 }
 rnc_result rnc_node_drop_path(rnc_node *n, const uint8_t destination[16]) {
+  rnc_result r = RNC_STATE;
   size_t i;
   if (!n || !destination)
     return RNC_INVALID;
   for (i = 0; i < RNC_NODE_ROUTES; i++)
-    if (n->routes[i].used && same(n->routes[i].route.destination, destination)) {
-      n->routes[i].used = 0;
-      return RNC_OK;
+    if (same(n->routes[i].route.destination, destination)) {
+      if (n->routes[i].used)
+        r = RNC_OK;
+      n->routes[i].used = n->routes[i].away = 0;
     }
-  return RNC_STATE;
+  return r;
 }
 size_t rnc_node_drop_via(rnc_node *n, const uint8_t next_hop[16]) {
   size_t i, dropped = 0;
   if (!n || !next_hop)
     return 0;
   for (i = 0; i < RNC_NODE_ROUTES; i++)
-    if (n->routes[i].used && same(n->routes[i].route.next_hop, next_hop)) {
-      n->routes[i].used = 0;
-      dropped++;
+    if (same(n->routes[i].route.next_hop, next_hop)) {
+      dropped += n->routes[i].used != 0;
+      n->routes[i].used = n->routes[i].away = 0;
     }
   return dropped;
 }
@@ -752,11 +790,15 @@ size_t rnc_node_drop_announce_queues(rnc_node *n) {
     }
   return dropped;
 }
-rnc_result rnc_node_remove_interface(rnc_node *n, uint32_t id) {
+static rnc_result interface_gone(rnc_node *n, uint32_t id, int returns) {
   node_interface *iface;
   size_t i;
   if (!n || !id)
     return RNC_INVALID;
+  if (!returns)
+    for (i = 0; i < RNC_NODE_ROUTES; i++)
+      if (n->routes[i].route.interface_id == id)
+        n->routes[i].away = 0;
   iface = interface(n, id);
   if (!iface)
     return RNC_STATE;
@@ -765,8 +807,10 @@ rnc_result rnc_node_remove_interface(rnc_node *n, uint32_t id) {
     if (n->tunnels[i].used && n->tunnels[i].interface_id == id)
       n->tunnels[i].interface_id = 0; /* its paths stay for when it returns */
   for (i = 0; i < RNC_NODE_ROUTES; i++)
-    if (n->routes[i].route.interface_id == id)
+    if (n->routes[i].used && n->routes[i].route.interface_id == id) {
       n->routes[i].used = 0;
+      n->routes[i].away = returns;
+    }
   for (i = 0; i < RNC_NODE_LINKS; i++)
     if (n->links[i].in == id || n->links[i].out == id)
       n->links[i].used = 0;
@@ -790,6 +834,12 @@ rnc_result rnc_node_remove_interface(rnc_node *n, uint32_t id) {
       e->interface_id = 0;
   }
   return RNC_OK;
+}
+rnc_result rnc_node_remove_interface(rnc_node *n, uint32_t id) {
+  return interface_gone(n, id, 0);
+}
+rnc_result rnc_node_interface_away(rnc_node *n, uint32_t id) {
+  return interface_gone(n, id, 1);
 }
 rnc_result rnc_node_add_destination_ex(rnc_node *n,
                                        const rnc_identity *identity, int type,
@@ -1041,9 +1091,13 @@ static uint64_t path_lifetime(const rnc_node *n, uint32_t iface) {
     return UINT64_C(21600000);
   return PATH_LIFETIME;
 }
+/* Whether a path search that came in on `ingress` may go out on `target`. The modes do not matter here: they hold
+ * back announces only (Transport.path_request goes through all interfaces). */
+static int search_target(rnc_node *n, uint32_t ingress, uint32_t target) {
+  return n->transport || interface(n, ingress)->local || interface(n, target)->local;
+}
 static int relay_target(rnc_node *n, uint32_t ingress, uint32_t target) {
-  return (n->transport || interface(n, ingress)->local ||
-          interface(n, target)->local) &&
+  return search_target(n, ingress, target) &&
          mode_allows(interface(n, ingress), interface(n, target));
 }
 static size_t relay_count(rnc_node *n, uint32_t ingress) {
@@ -1146,6 +1200,19 @@ static int egress_limit_pr(node_interface *i, uint64_t now) {
     return 0;
   return freq_hz(&i->op, now, 1, 1) > ic_hz(i->ingress.ec_pr_freq_mhz, 5000u) &&
          i->op.count >= 2;
+}
+/* Transport.request_path, recursive: a search for somebody else shares the announce cap of the interface, and waits
+ * for announces that are queued there. 1 if it may go now; its air time is then counted. */
+static int search_within_cap(rnc_node *n, node_interface *out, size_t wire, uint64_t now) {
+  const uint64_t share = (uint64_t)out->bitrate * (out->cap ? out->cap : 20u);
+  size_t i;
+  for (i = 0; i < RNC_NODE_QUEUE; i++)
+    if (n->queued[i].used && n->queued[i].iface == out->id)
+      return 0;
+  if (out->announce_after > now)
+    return 0;
+  out->announce_after = after(now, ((uint64_t)wire * UINT64_C(8000000) + share - 1u) / share);
+  return 1;
 }
 static void hold_announce(rnc_node *n, uint32_t iface, const rnc_packet *wire,
                           uint8_t hops) {
@@ -1692,7 +1759,6 @@ static void tunnel_restore(rnc_node *n, node_tunnel *t, uint32_t ingress,
   for (i = 0; i < RNC_NODE_TUNNEL_PATHS; i++) {
     node_tunnel_path *p = &t->paths[i];
     node_route *existing, *slot = NULL;
-    size_t k;
     int add = 0;
     if (!p->used)
       continue;
@@ -1707,11 +1773,7 @@ static void tunnel_restore(rnc_node *n, node_tunnel *t, uint32_t ingress,
       if (existing)
         slot = existing;
       else
-        for (k = 0; k < RNC_NODE_ROUTES; k++)
-          if (!n->routes[k].used || n->routes[k].route.expires_ms <= now) {
-            slot = &n->routes[k];
-            break;
-          }
+        slot = route_place(n, now);
     }
     if (!add || !slot) {
       if (!add)
@@ -2283,12 +2345,11 @@ static rnc_result announced(rnc_node *n, uint32_t ingress, rnc_packet *p,
   if (update) {
     if (route)
       slot = (size_t)(route - n->routes);
-    else
-      for (i = 0; i < RNC_NODE_ROUTES; i++)
-        if (!n->routes[i].used || n->routes[i].route.expires_ms <= now) {
-          slot = i;
-          break;
-        }
+    else {
+      const node_route *place = route_place(n, now);
+      if (place)
+        slot = (size_t)(place - n->routes);
+    }
     if (slot == RNC_NODE_ROUTES)
       slot = route_victim(n, ingress);
     if (slot == RNC_NODE_ROUTES) { /* every route is worth more: the announce is dropped */
@@ -2360,8 +2421,8 @@ static rnc_result requested(rnc_node *n, uint32_t ingress,
   node_route *route;
   rnc_packet reply;
   node_request entry = {0};
-  uint8_t mark[32];
-  size_t i;
+  uint8_t mark[32], raw[RNC_MTU];
+  size_t i, wire;
   int pr_limited, filtered = 0;
   uint64_t due;
   rnc_result r;
@@ -2428,7 +2489,7 @@ static rnc_result requested(rnc_node *n, uint32_t ingress,
     filtered = !in->local && !in->recursive && in->mode == RNC_MODE_BOUNDARY;
     /* A local client's request is always passed on to the other interfaces, by a node that is not a transport
      * instance too (Transport.path_request's is_from_local_client branch, which has no transport or limiter test). */
-    if (!search || (!in->local && (pr_limited || !n->transport)) || !relay_count(n, ingress))
+    if (!search || (!in->local && (pr_limited || !n->transport)))
       return RNC_OK;
   }
   if (d || route) {
@@ -2470,13 +2531,16 @@ static rnc_result requested(rnc_node *n, uint32_t ingress,
     if (r != RNC_OK)
       return r;
     entry.pending = 1;
+    if (rnc_packet_encode(&reply, raw, sizeof(raw), &wire) != RNC_OK)
+      return RNC_PROTOCOL;
     for (i = 0; i < RNC_NODE_INTERFACES; i++) {
       node_interface *out = &n->interfaces[i];
       if (out->id && out->id != ingress &&
-          relay_target(n, ingress, out->id) &&
+          search_target(n, ingress, out->id) &&
           (!filtered || out->mode == RNC_MODE_BOUNDARY ||
            out->mode == RNC_MODE_GATEWAY || out->local) &&
-          !egress_limit_pr(out, now)) {
+          !egress_limit_pr(out, now) &&
+          (interface(n, ingress)->local || search_within_cap(n, out, wire, now))) {
         emit(n, RNC_NODE_SEND, out->id, &reply);
         freq_add(&out->op, now);
       }
@@ -2499,7 +2563,7 @@ rnc_result rnc_node_request_path_ex(rnc_node *n, const uint8_t address[16],
   rnc_packet p;
   rnc_result r;
   node_interface *iface = NULL;
-  size_t i, wire;
+  size_t wire;
   uint8_t raw[RNC_MTU];
   if (!n || !address || now < n->now || (tag && (!tag_size || tag_size > 16)))
     return RNC_INVALID;
@@ -2533,17 +2597,10 @@ rnc_result rnc_node_request_path_ex(rnc_node *n, const uint8_t address[16],
   if (r != RNC_OK)
     return r;
   if (iface && recursive) {
-    for (i = 0; i < RNC_NODE_QUEUE; i++)
-      if (n->queued[i].used && n->queued[i].iface == interface_id)
-        return RNC_AGAIN;
-    if (iface->announce_after > now)
-      return RNC_AGAIN;
     if (rnc_packet_encode(&p, raw, sizeof(raw), &wire) != RNC_OK)
       return RNC_PROTOCOL;
-    iface->announce_after =
-        after(now, ((uint64_t)wire * UINT64_C(8000000) +
-                    (uint64_t)iface->bitrate * (iface->cap ? iface->cap : 20u) - 1u) /
-                       ((uint64_t)iface->bitrate * (iface->cap ? iface->cap : 20u)));
+    if (!search_within_cap(n, iface, wire, now))
+      return RNC_AGAIN;
   }
   if (iface)
     emit(n, RNC_NODE_SEND, interface_id, &p);
@@ -3104,8 +3161,8 @@ rnc_result rnc_node_tick(rnc_node *n, uint64_t unix_seconds, uint64_t now) {
         unix_seconds >= n->blackhole[i].entry.until)
       n->blackhole[i].used = 0;
   for (i = 0; i < RNC_NODE_ROUTES; i++)
-    if (n->routes[i].used && n->routes[i].route.expires_ms <= now)
-      n->routes[i].used = 0;
+    if (n->routes[i].route.expires_ms <= now)
+      n->routes[i].used = n->routes[i].away = 0;
   for (i = 0; i < RNC_NODE_LINKS; i++)
     if (n->links[i].used && !n->links[i].local && n->links[i].expiry <= now)
       n->links[i].used = 0;
@@ -3269,6 +3326,18 @@ rnc_result rnc_node_route_at(const rnc_node *n, size_t ordinal, uint64_t now,
     }
   return RNC_AGAIN;
 }
+/* Whether the route goes into the saved state: one for each destination, the one in use before one that is away. */
+static int route_saved(const rnc_node *n, size_t i, uint64_t now) {
+  const node_route *r = &n->routes[i];
+  size_t k;
+  if ((!r->used && !r->away) || r->route.expires_ms <= now || !route_storable(r))
+    return 0;
+  for (k = 0; !r->used && k < RNC_NODE_ROUTES; k++)
+    if ((n->routes[k].used || (n->routes[k].away && k < i)) &&
+        same(n->routes[k].route.destination, r->route.destination))
+      return 0;
+  return 1;
+}
 rnc_result rnc_node_state_export(const rnc_node *n, const rnc_identity *owner,
                                  uint64_t unix_seconds, uint64_t now,
                                  void *output, size_t capacity,
@@ -3285,8 +3354,7 @@ rnc_result rnc_node_state_export(const rnc_node *n, const rnc_identity *owner,
       !written)
     return RNC_INVALID;
   for (i = 0; i < RNC_NODE_ROUTES; i++)
-    if (n->routes[i].used && n->routes[i].route.expires_ms > now &&
-        route_storable(&n->routes[i])) {
+    if (route_saved(n, i, now)) {
       r = rnc_packet_encode(&n->routes[i].packet, raw, sizeof(raw), &size);
       if (r != RNC_OK)
         return r;
@@ -3305,8 +3373,7 @@ rnc_result rnc_node_state_export(const rnc_node *n, const rnc_identity *owner,
   state[30] = (uint8_t)(count >> 8);
   state[31] = (uint8_t)count;
   for (i = 0; i < RNC_NODE_ROUTES; i++)
-    if (n->routes[i].used && n->routes[i].route.expires_ms > now &&
-        route_storable(&n->routes[i])) {
+    if (route_saved(n, i, now)) {
       const node_route *entry = &n->routes[i];
       uint64_t seconds = (entry->route.expires_ms - now + 999u) / 1000u;
       r = rnc_packet_encode(&entry->packet, raw, sizeof(raw), &size);
@@ -3452,9 +3519,8 @@ static node_blackhole *blackhole_find(const rnc_node *n,
 static void blackhole_drop_paths(rnc_node *n, const uint8_t identity[16]) {
   size_t i;
   for (i = 0; i < RNC_NODE_ROUTES; i++)
-    if (n->routes[i].used &&
-        same(n->routes[i].route.announce.identity.hash, identity))
-      n->routes[i].used = 0;
+    if (same(n->routes[i].route.announce.identity.hash, identity))
+      n->routes[i].used = n->routes[i].away = 0;
 }
 /* Adds or replaces an entry; RNC_STATE if a live one exists and !replace. */
 static rnc_result blackhole_set(rnc_node *n, const uint8_t identity[16],

@@ -620,6 +620,89 @@ static void state_test(void) {
   rnc_identity_clear(&id);
   rnc_identity_clear(&remote);
 }
+static rnc_packet away_announce(const rnc_identity *who, uint64_t at) {
+  rnc_packet p;
+  CHECK(rnc_announce_create(who, "node.away", NULL, 0, at, rng, NULL, &p) == RNC_OK);
+  return p;
+}
+/* A radio that is away for a moment: its paths are not used meanwhile and are there again when it is back. */
+static void interface_away(void) {
+  rnc_identity self = identity(), src = identity();
+  rnc_packet a = away_announce(&src, 1000), newer;
+  rnc_route route;
+  uint8_t state[2048];
+  size_t written, i;
+  int round;
+  for (round = 0; round < 7; round++) {
+    rnc_node *n = rnc_node_new(&self, 1, rng, NULL);
+    CHECK(n && rnc_node_add_interface(n, 1, 10000) == RNC_OK && rnc_node_add_interface(n, 2, 1000000) == RNC_OK);
+    CHECK(rnc_node_input(n, 1, &a, 1000, 10) == RNC_OK);
+    discard(n);
+    CHECK(rnc_node_interface_away(n, 1) == RNC_OK);
+    CHECK(rnc_node_interface_away(n, 1) == RNC_STATE);
+    CHECK(rnc_node_lookup(n, a.destination, 20, &route) == RNC_AGAIN);
+    CHECK(rnc_node_route_at(n, 0, 20, &route) == RNC_AGAIN);
+    switch (round) {
+    case 1: /* the same announce comes back by another way: the path it had is the better one */
+      newer = a;
+      newer.hops = 3;
+      CHECK(rnc_node_input(n, 2, &newer, 1000, 30) == RNC_OK);
+      CHECK(rnc_node_lookup(n, a.destination, 30, &route) == RNC_OK && route.interface_id == 2);
+      break;
+    case 2: /* a later announce by another way: the destination has moved */
+      newer = away_announce(&src, 1005);
+      CHECK(rnc_node_input(n, 2, &newer, 1005, 30) == RNC_OK);
+      break;
+    case 3: /* taken out for good */
+      CHECK(rnc_node_remove_interface(n, 1) == RNC_STATE);
+      break;
+    case 4: /* told to forget it */
+      (void)rnc_node_drop_path(n, a.destination);
+      break;
+    case 5: /* blocked meanwhile */
+      CHECK(rnc_node_blackhole(n, src.hash, 0, NULL, 0) == RNC_OK);
+      break;
+    case 6: /* saved meanwhile */
+      CHECK(rnc_node_state_export(n, &self, 1000, 40, state, sizeof(state), &written) == RNC_OK);
+      rnc_node_free(n);
+      n = rnc_node_new(&self, 1, rng, NULL);
+      CHECK(n && rnc_node_add_interface(n, 1, 10000) == RNC_OK);
+      CHECK(rnc_node_state_import(n, &self, 1001, 50, state, written) == RNC_OK);
+      break;
+    default:
+      break;
+    }
+    discard(n);
+    if (round != 6)
+      CHECK(rnc_node_add_interface(n, 1, 10000) == RNC_OK);
+    if (round == 2)
+      CHECK(rnc_node_lookup(n, a.destination, 60, &route) == RNC_OK && route.interface_id == 2);
+    else if (round >= 3 && round <= 5)
+      CHECK(rnc_node_lookup(n, a.destination, 60, &route) == RNC_AGAIN);
+    else
+      CHECK(rnc_node_lookup(n, a.destination, 60, &route) == RNC_OK && route.interface_id == 1 && route.hops == 1);
+    CHECK(rnc_node_route_at(n, 1, 60, &route) == RNC_AGAIN); /* never twice */
+    rnc_node_free(n);
+  }
+  { /* paths of an interface that is away make room for paths that can be used */
+    rnc_node *n = rnc_node_new(&self, 1, rng, NULL);
+    CHECK(n && rnc_node_add_interface(n, 1, 10000) == RNC_OK && rnc_node_add_interface(n, 2, 1000000) == RNC_OK);
+    CHECK(rnc_node_input(n, 1, &a, 1000, 10) == RNC_OK);
+    discard(n);
+    CHECK(rnc_node_interface_away(n, 1) == RNC_OK);
+    for (i = 0; i < RNC_NODE_ROUTES; i++) {
+      rnc_identity other = identity();
+      newer = away_announce(&other, 1000);
+      CHECK(rnc_node_input(n, 2, &newer, 1000, 100000 + 20000 * i) == RNC_OK);
+      discard(n);
+      CHECK(rnc_node_lookup(n, newer.destination, 100000 + 20000 * i, &route) == RNC_OK);
+    }
+    CHECK(rnc_node_add_interface(n, 1, 10000) == RNC_OK);
+    CHECK(rnc_node_lookup(n, a.destination, 100000 + 20000 * i, &route) == RNC_AGAIN);
+    CHECK(rnc_node_route_at(n, RNC_NODE_ROUTES - 1, 100000 + 20000 * i, &route) == RNC_OK);
+    rnc_node_free(n);
+  }
+}
 static void local_clients(void) {
   rnc_identity own = identity(), remote = identity(), child = identity();
   rnc_node *n = rnc_node_new(&own, 0, rng, NULL);
@@ -1749,6 +1832,8 @@ int main(int argc, char **argv) {
     local_clients();
   else if (!strcmp(argv[1], "local_pr"))
     local_path_request();
+  else if (!strcmp(argv[1], "interface_away"))
+    interface_away();
   else if (!strcmp(argv[1], "state"))
     state_test();
   else if (!strcmp(argv[1], "mesh"))

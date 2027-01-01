@@ -711,7 +711,11 @@ static void disconnect_interface(rnc_host *h, host_interface *f, int error) {
     f->child = 0;
   }
   if (f->node_added) {
-    (void)rnc_node_remove_interface(h->node, f->status.interface_id);
+    /* one that reconnects by itself keeps its paths, as in the reference; rnc_host_remove() drops them */
+    if (f->status.local || f->accepted || f->status.parent_id)
+      (void)rnc_node_remove_interface(h->node, f->status.interface_id);
+    else
+      (void)rnc_node_interface_away(h->node, f->status.interface_id);
     f->node_added = 0;
     (void)emit_host(h, RNC_HOST_DOWN, f->status.interface_id, error, NULL);
     if (error)
@@ -1999,6 +2003,7 @@ rnc_result rnc_host_remove(rnc_host *h, uint32_t id) {
       (void)rnc_host_remove(h, h->interfaces[i].status.interface_id);
   leave_rnode(f);
   disconnect_interface(h, f, 0);
+  (void)rnc_node_remove_interface(h->node, id);
   lookup_abandon(f);
   ble_abandon(f);
   free(f->i2p_peers);

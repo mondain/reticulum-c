@@ -165,7 +165,12 @@ rnc_result rnc_node_filter_type(rnc_node *node, const uint8_t name_hash[10], int
 rnc_result rnc_node_required_only(rnc_node *node, int on);
 rnc_result rnc_node_interface_policy(rnc_node *node, uint32_t interface_id,
                                      const rnc_interface_policy *policy);
+/* Takes the interface out for good, with its paths. Also for one that is away (RNC_STATE: it was not there). */
 rnc_result rnc_node_remove_interface(rnc_node *node, uint32_t interface_id);
+/* As rnc_node_remove_interface, for an interface that is expected back (a radio whose line dropped): its paths are not
+ * used meanwhile, and are there again after rnc_node_add_interface with the same id, unless they expired, a later
+ * announce arrived by another interface, or the table was needed for other paths. */
+rnc_result rnc_node_interface_away(rnc_node *node, uint32_t interface_id);
 /* The reference's drop_path, drop_all_via and drop_announce_queues. A dropped path is forgotten at once and
  * learned again from the next announce. drop_path returns RNC_STATE when there was no such path; drop_via
  * returns how many paths used that next hop; drop_announce_queues discards the announces waiting to be sent

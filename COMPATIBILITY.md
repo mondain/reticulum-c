@@ -1511,6 +1511,11 @@ short connections against a daemon) and `reticulum_node_process_status_options_r
   reference has no such rule. A node told that its time is only an estimate (`rnc_node_set_clock_known`) takes them:
   the board firmware does so until a clock source or the user has given the time
   (`reticulum_node_future_announce`, `mcu/tests/test_clock.c`).
+- An interface that reconnects by itself (an RNode, a serial line, an outgoing TCP connection) keeps its paths, as in
+  the reference. They used to be dropped with the line, so after a restart of a radio nobody behind it was reachable
+  until the next announce. Here they are not used while the interface is away: a path heard by another interface
+  meanwhile serves until then, and the later announce decides on the return. A connection that was accepted, and an
+  interface that is taken out, take their paths along (`reticulum_node_interface_away`, `reticulum_host_rnode_tcp`).
 - Slow interfaces (below 80 kbit/s: most LoRa settings, KISS, AX.25). The node never waits for one, like the
   reference, which queues without a limit. Here the queue is 32 packets and is shared: when it is full, the
   interface whose packets take the most places loses its newest one, and the senders take turns. The node's own
