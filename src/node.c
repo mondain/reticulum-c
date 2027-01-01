@@ -882,6 +882,12 @@ static uint64_t announce_time(const rnc_announce *a) {
     t = (t << 8) | a->random_hash[i];
   return t;
 }
+/* A relayed announce carries a transport id, 16 bytes more than one fresh from its destination,
+ * and nothing is transmitted above 127 hops. */
+#define RELAYED_ANNOUNCE_MAX (RNC_MTU - 35u)
+static int announce_relayable(const rnc_packet *p) {
+  return p->data_size <= RELAYED_ANNOUNCE_MAX && p->hops <= 127;
+}
 static void relay_announce(rnc_node *n, rnc_packet *p) {
   p->flags = (uint8_t)((p->flags & 0x2fu) | 0x50u);
   memcpy(p->transport_id, n->id, 16);
@@ -2326,6 +2332,9 @@ static rnc_result requested(rnc_node *n, uint32_t ingress,
       if (request.has_transport &&
           same(route->route.next_hop, request.transport_id))
         return RNC_OK;
+      /* learned at 128 hops, or oversize from a checkpoint of 0.10.0 or before: it cannot be sent on */
+      if (!announce_relayable(&route->packet))
+        return RNC_OK;
       reply = route->packet;
       relay_announce(n, &reply);
     }
@@ -2822,6 +2831,9 @@ rnc_result rnc_node_input(rnc_node *n, uint32_t ingress,
    * learned and never passed on. Everything else keeps the stricter 127 bound. */
   if (p.hops >= (type == RNC_ANNOUNCE ? 128u : 127u))
     return RNC_PROTOCOL;
+  /* as Transport.inbound: an announce must leave room for the transport id a relay adds */
+  if (type == RNC_ANNOUNCE && p.data_size > RELAYED_ANNOUNCE_MAX)
+    return RNC_PROTOCOL;
   /* the reference's hop limiter, on the hops as they arrived: such a packet is dropped, and that is no error */
   if (p.hops >= n->hop_limit || (interface(n, ingress)->hop_limit && p.hops >= interface(n, ingress)->hop_limit))
     return RNC_OK;
@@ -3045,8 +3057,12 @@ rnc_result rnc_node_tick(rnc_node *n, uint64_t unix_seconds, uint64_t now) {
       if (best == RNC_NODE_QUEUE)
         break;
       if (rnc_packet_encode(&n->queued[best].packet, raw, sizeof(raw), &wire) !=
-          RNC_OK)
-        return RNC_PROTOCOL;
+          RNC_OK) {
+        /* never expected: dropped, since keeping it would fail this tick and every later one */
+        n->queued[best].used = 0;
+        again = 1;
+        continue;
+      }
       /* Default 2 percent announce bandwidth, rounded up in milliseconds. */
       wait = ((uint64_t)wire * UINT64_C(8000000) +
               (uint64_t)iface->bitrate * (iface->cap ? iface->cap : 20u) - 1u) /
@@ -3070,6 +3086,8 @@ rnc_result rnc_node_tick(rnc_node *n, uint64_t unix_seconds, uint64_t now) {
   return RNC_OK;
 }
 
+/* A path learned at 128 hops has no wire form, so checkpoints leave it out. */
+static int route_storable(const node_route *entry) { return entry->packet.hops <= 127; }
 /* Checkpoints contain signed announces and an owner signature. The host owns
  * their file/transaction policy; importing cannot create application
  * privileges. */
@@ -3135,7 +3153,8 @@ rnc_result rnc_node_state_export(const rnc_node *n, const rnc_identity *owner,
       !written)
     return RNC_INVALID;
   for (i = 0; i < RNC_NODE_ROUTES; i++)
-    if (n->routes[i].used && n->routes[i].route.expires_ms > now) {
+    if (n->routes[i].used && n->routes[i].route.expires_ms > now &&
+        route_storable(&n->routes[i])) {
       r = rnc_packet_encode(&n->routes[i].packet, raw, sizeof(raw), &size);
       if (r != RNC_OK)
         return r;
@@ -3154,7 +3173,8 @@ rnc_result rnc_node_state_export(const rnc_node *n, const rnc_identity *owner,
   state[30] = (uint8_t)(count >> 8);
   state[31] = (uint8_t)count;
   for (i = 0; i < RNC_NODE_ROUTES; i++)
-    if (n->routes[i].used && n->routes[i].route.expires_ms > now) {
+    if (n->routes[i].used && n->routes[i].route.expires_ms > now &&
+        route_storable(&n->routes[i])) {
       const node_route *entry = &n->routes[i];
       uint64_t seconds = (entry->route.expires_ms - now + 999u) / 1000u;
       r = rnc_packet_encode(&entry->packet, raw, sizeof(raw), &size);
@@ -3581,7 +3601,7 @@ rnc_result rnc_node_tunnels_export(const rnc_node *n, const rnc_identity *owner,
     count++;
     need += 41;
     for (k = 0; k < RNC_NODE_TUNNEL_PATHS; k++)
-      if (n->tunnels[i].paths[k].used) {
+      if (n->tunnels[i].paths[k].used && route_storable(&n->tunnels[i].paths[k].entry)) {
         r = rnc_packet_encode(&n->tunnels[i].paths[k].entry.packet, raw,
                               sizeof(raw), &size);
         if (r != RNC_OK)
@@ -3612,7 +3632,7 @@ rnc_result rnc_node_tunnels_export(const rnc_node *n, const rnc_identity *owner,
     for (k = 0; k < RNC_NODE_TUNNEL_PATHS; k++) {
       const node_tunnel_path *p = &t->paths[k];
       uint64_t path_seconds;
-      if (!p->used)
+      if (!p->used || !route_storable(&p->entry))
         continue;
       r = rnc_packet_encode(&p->entry.packet, raw, sizeof(raw), &size);
       if (r != RNC_OK) {

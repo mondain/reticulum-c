@@ -1022,6 +1022,145 @@ static void announce_deferred_full(void) {
   rnc_node_free(n);
   rnc_identity_clear(&id);
 }
+/* A validly signed announce of `size` data bytes: a hostile peer is not bound by the size limit of
+ * rnc_announce_create. */
+static rnc_packet announce_of_size(size_t size) {
+  rnc_identity id = identity();
+  rnc_packet p;
+  uint8_t signed_data[RNC_MTU];
+  CHECK(size >= 148 && size <= RNC_MTU - 19);
+  CHECK(rnc_announce_create(&id, "size.limit", NULL, 0, 1000, rng, NULL, &p) == RNC_OK);
+  memset(p.data + 148, 0x41, size - 148);
+  p.data_size = size;
+  memcpy(signed_data, p.destination, 16);
+  memcpy(signed_data + 16, p.data, 84);
+  memcpy(signed_data + 100, p.data + 148, size - 148);
+  CHECK(rnc_identity_sign(&id, signed_data, size - 48, p.data + 84) == RNC_OK);
+  rnc_identity_clear(&id);
+  return p;
+}
+static unsigned sends(rnc_node *n, uint32_t iface) {
+  rnc_node_event e;
+  unsigned count = 0;
+  while (rnc_node_poll(n, &e) == RNC_OK)
+    count += e.type == RNC_NODE_SEND && e.interface_id == iface;
+  return count;
+}
+static rnc_node *transport_node(const rnc_identity *id) {
+  rnc_node *n = rnc_node_new(id, 1, rng, NULL);
+  CHECK(n && rnc_node_add_interface(n, 1, 1000000) == RNC_OK &&
+        rnc_node_add_interface(n, 2, 1000000) == RNC_OK);
+  return n;
+}
+static void ask_path(rnc_node *n, uint32_t iface, const uint8_t destination[16], uint64_t now) {
+  uint8_t asker[16] = {9}, tag[16];
+  rnc_packet request;
+  CHECK(rng(NULL, tag, 16) == RNC_OK);
+  CHECK(rnc_path_request_create(destination, asker, tag, 16, &request) == RNC_OK);
+  CHECK(rnc_node_input(n, iface, &request, 1000, now) == RNC_OK);
+}
+/* The node goes on working: a new announce is still learned and passed on. */
+static void still_relays(rnc_node *n, uint64_t now) {
+  rnc_packet p = announce_of_size(148);
+  discard(n);
+  CHECK(rnc_node_input(n, 1, &p, 1000, now) == RNC_OK);
+  CHECK(rnc_node_tick(n, 1000, now + 2000) == RNC_OK);
+  CHECK(sends(n, 2) == 1);
+}
+/* Relaying adds a 16 byte transport id, so an announce with no room for it is refused on arrival
+ * (Transport.inbound: "Excessive announce payload"). Queued, it could never be encoded and the
+ * node's tick failed from then on. */
+static void announce_oversize(void) {
+  static const size_t sizes[] = {465, 466, 481};
+  size_t i;
+  unsigned response;
+  for (i = 0; i < 3; i++)
+    for (response = 0; response < 2; response++) {
+      rnc_identity self = identity();
+      rnc_node *n = transport_node(&self);
+      rnc_packet p = announce_of_size(sizes[i]);
+      rnc_route route;
+      int fits = sizes[i] == 465;
+      p.context = response ? 11 : 0;
+      CHECK(rnc_node_input(n, 1, &p, 1000, 0) == (fits ? RNC_OK : RNC_PROTOCOL));
+      CHECK((rnc_node_lookup(n, p.destination, 0, &route) == RNC_OK) == fits);
+      discard(n);
+      CHECK(rnc_node_tick(n, 1000, 2000) == RNC_OK);
+      CHECK(sends(n, 2) == (fits && !response ? 1u : 0u));
+      ask_path(n, 2, p.destination, 3000);
+      CHECK(rnc_node_tick(n, 1000, 9000) == RNC_OK);
+      still_relays(n, 20000);
+      rnc_node_free(n);
+      rnc_identity_clear(&self);
+    }
+}
+/* A path at 128 hops is known but cannot be sent on, so a request for it gets no answer. */
+static void path_request_hop_limit(void) {
+  unsigned hops;
+  for (hops = 126; hops <= 127; hops++) {
+    rnc_identity self = identity();
+    rnc_node *n = transport_node(&self);
+    rnc_packet p = announce_of_size(148);
+    p.hops = (uint8_t)hops;
+    p.context = 11; /* learned without being passed on */
+    CHECK(rnc_node_input(n, 1, &p, 1000, 0) == RNC_OK);
+    discard(n);
+    ask_path(n, 2, p.destination, 100);
+    CHECK(rnc_node_tick(n, 1000, 9000) == RNC_OK);
+    CHECK(sends(n, 2) == (hops == 126 ? 1u : 0u));
+    still_relays(n, 20000);
+    rnc_node_free(n);
+    rnc_identity_clear(&self);
+  }
+}
+/* A path at 128 hops has no wire form: the checkpoint leaves it out and keeps the others. */
+static void state_hop_limit(void) {
+  rnc_identity self = identity();
+  rnc_node *a = transport_node(&self), *b = transport_node(&self);
+  rnc_packet far = announce_of_size(148), near = announce_of_size(148);
+  rnc_route route;
+  uint8_t state[2048];
+  size_t written;
+  far.hops = 127;
+  CHECK(rnc_node_input(a, 1, &far, 1000, 0) == RNC_OK);
+  CHECK(rnc_node_input(a, 1, &near, 1000, 0) == RNC_OK);
+  CHECK(rnc_node_state_export(a, &self, 1000, 10, state, sizeof(state), &written) == RNC_OK);
+  CHECK(rnc_node_state_import(b, &self, 1000, 10, state, written) == RNC_OK);
+  CHECK(rnc_node_lookup(b, near.destination, 10, &route) == RNC_OK);
+  CHECK(rnc_node_lookup(b, far.destination, 10, &route) != RNC_OK);
+  rnc_node_free(a);
+  rnc_node_free(b);
+  rnc_identity_clear(&self);
+}
+/* A checkpoint of 0.10.0 or before can hold an oversize announce: it loads, and a request for
+ * that path does not stop the node. */
+static void state_oversize(void) {
+  rnc_identity self = identity();
+  rnc_node *n = transport_node(&self);
+  rnc_packet p = announce_of_size(481);
+  uint8_t state[1024] = {'R', 'N', 'C', 'S', 1};
+  size_t wire, at = 46;
+  p.hops = 1;
+  memcpy(state + 6, self.hash, 16);
+  state[28] = 1000 >> 8; /* written at 1000 */
+  state[29] = 1000 & 0xff;
+  state[31] = 1; /* one path */
+  state[35] = 1; /* on interface 1 */
+  state[42] = 2000 >> 8; /* until 2000 */
+  state[43] = 2000 & 0xff;
+  CHECK(rnc_packet_encode(&p, state + at, sizeof(state) - at, &wire) == RNC_OK);
+  state[44] = (uint8_t)(wire >> 8);
+  state[45] = (uint8_t)wire;
+  at += wire;
+  CHECK(rnc_identity_sign(&self, state, at, state + at) == RNC_OK);
+  CHECK(rnc_node_state_import(n, &self, 1000, 10, state, at + 64) == RNC_OK);
+  ask_path(n, 2, p.destination, 100);
+  CHECK(rnc_node_tick(n, 1000, 9000) == RNC_OK);
+  CHECK(sends(n, 2) == 0);
+  still_relays(n, 20000);
+  rnc_node_free(n);
+  rnc_identity_clear(&self);
+}
 int main(int argc, char **argv) {
   CHECK(argc == 2);
   if (!strcmp(argv[1], "paths"))
@@ -1052,6 +1191,14 @@ int main(int argc, char **argv) {
     hops_to();
   else if (!strcmp(argv[1], "announce_hop_limit"))
     announce_hop_limit();
+  else if (!strcmp(argv[1], "announce_oversize"))
+    announce_oversize();
+  else if (!strcmp(argv[1], "path_request_hop_limit"))
+    path_request_hop_limit();
+  else if (!strcmp(argv[1], "state_hop_limit"))
+    state_hop_limit();
+  else if (!strcmp(argv[1], "state_oversize"))
+    state_oversize();
   else if (!strcmp(argv[1], "announce_same_second"))
     announce_same_second();
   else if (!strcmp(argv[1], "announce_deferred_full"))
