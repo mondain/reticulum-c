@@ -323,6 +323,7 @@ static void rnode_task(void *) {
   const rnc_rnode_io *active = &g_usb_io;
   for (;;) {
     uint64_t now_us = platform_now_ms(NULL) * 1000u;
+    rnc_ble_poll();
     if (RNC_HAVE_BLE && rnc_ble_available() > 0) {
       active = &rnc_ble_io;
       rnc_status_set_link(RNC_LINK_BLE);

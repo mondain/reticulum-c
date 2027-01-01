@@ -1,3 +1,4 @@
+#include "ble_mode.h"
 #include "wifi_mode.h"
 
 #if defined(ARDUINO_ARCH_ESP32)
@@ -113,7 +114,9 @@ bool rnc_settings_save(const rnc_mcu_cfg *cfg) {
   if (cfg->ble_pin[0])
     ok = prefs.putString("ble_pin", cfg->ble_pin) > 0 && ok;
   else
-    prefs.remove("ble_pin"); // no PIN: Bluetooth stays off
+    prefs.remove("ble_pin"); // no PIN: Bluetooth stays off, and nobody stays paired
+  if (!cfg->ble_pin[0])
+    ok = rnc_ble_forget() && ok;
   ok = prefs.putString("lora_mode", cfg->lora.mode == RNC_LORA_MODE_LEAF      ? "leaf"
                                     : cfg->lora.mode == RNC_LORA_MODE_GATEWAY ? "gateway"
                                                                                : "off") > 0 && ok;

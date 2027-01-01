@@ -68,8 +68,9 @@ void rnc_status_fill(rnc_status *out, uint64_t now_ms) {
     }
   }
   // Bluetooth runs only in RNode mode; the PIN is copied only while the rule allows showing it
+  // and another device can still be paired with it
   out->ble = rnode ? rnc_ble_state() : RNC_BLE_OFF;
-  if (rnc_status_pin_visible(out->ble, g_cfg.ble_pin[0] != 0))
+  if (rnc_status_pin_visible(out->ble, g_cfg.ble_pin[0] != 0 && rnc_ble_pairing_open()))
     memcpy(out->pin, g_cfg.ble_pin, sizeof(out->pin));
 }
 #endif
