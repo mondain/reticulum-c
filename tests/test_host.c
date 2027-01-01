@@ -501,6 +501,62 @@ static void idle_connections_test(void) {
   bp_free(&b);
   puts("host idle connections tests passed");
 }
+static void bp_send_packet(int fd, const rnc_packet *p) {
+  uint8_t raw[RNC_MAX_MTU], framed[RNC_HOST_FRAME_MAX];
+  size_t n, m;
+  CHECK(rnc_packet_encode(p, raw, sizeof(raw), &n) == RNC_OK &&
+        rnc_host_frame_encode(RNC_HOST_HDLC, 0, raw, n, framed, sizeof(framed), &m) == RNC_OK);
+  CHECK(write(fd, framed, m) == (ssize_t)m);
+}
+static void bp_settle(bp *b) {
+  unsigned i;
+  for (i = 0; i < 100; ++i) {
+    bp_step(b, 10);
+    bp_drain_events(b);
+  }
+}
+static rnc_packet bp_announce(bp *b) {
+  rnc_identity id;
+  rnc_packet p;
+  CHECK(rnc_identity_generate(&id, random_bytes, &b->seed) == RNC_OK);
+  CHECK(rnc_announce_create(&id, "reticulum_c.bp.peer", NULL, 0, 1700000000, random_bytes, &b->seed, &p) == RNC_OK);
+  rnc_identity_clear(&id);
+  return p;
+}
+/* more packets to pass on than the node can remember: every connection is still read */
+static void full_tables_test(void) {
+  bp b;
+  int peer, other;
+  unsigned i;
+  rnc_packet far, p = {0}, late[2];
+  rnc_route route;
+  bp_setup(&b);
+  peer = bp_connect(&b, 0);
+  other = bp_connect(&b, 0);
+  far = bp_announce(&b);
+  bp_send_packet(other, &far);
+  bp_settle(&b);
+  CHECK(rnc_node_lookup(b.node, far.destination, b.now, &route) == RNC_OK);
+  p.flags = 0x40;
+  memcpy(p.destination, far.destination, 16);
+  memcpy(p.transport_id, b.id.hash, 16);
+  p.data_size = 4;
+  for (i = 0; i < 300; ++i) {
+    memcpy(p.data, &i, 4);
+    bp_send_packet(peer, &p);
+  }
+  bp_settle(&b);
+  for (i = 0; i < 2; ++i) {
+    late[i] = bp_announce(&b);
+    bp_send_packet(i ? other : peer, &late[i]);
+    bp_settle(&b);
+    CHECK(rnc_node_lookup(b.node, late[i].destination, b.now, &route) == RNC_OK);
+  }
+  close(peer);
+  close(other);
+  bp_free(&b);
+  puts("host full tables tests passed");
+}
 /* the programs of this machine are never shut out by peers from the network */
 static void local_place_test(void) {
   bp b;
@@ -2654,6 +2710,8 @@ int main(int argc, char **argv) {
     stuck_stream_test(0);
   else if (!strcmp(argv[1], "stuck_outgoing"))
     stuck_stream_test(1);
+  else if (!strcmp(argv[1], "full_tables"))
+    full_tables_test();
   else if (!strcmp(argv[1], "pressure"))
     serial_pressure_test();
   else if (!strcmp(argv[1], "device"))

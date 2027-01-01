@@ -1469,6 +1469,13 @@ short connections against a daemon) and `reticulum_node_process_status_options_r
   program of this machine always gets a place. Links to a request destination (`rnx`, the git server, pages,
   remote management) and to the `rncp` listener: one that was never used is closed first, then the one idle
   longest; a link with a request or a transfer under way is kept. The peer is told that its link closed.
+- Full node tables (return paths for proofs, relayed links, path requests, paths). A packet that finds one full
+  is never held back, which would stop the node reading that interface. The neighbour that holds the most
+  entries gives one up: the oldest, and of its links one that was not accepted yet before the one unused
+  longest. A neighbour whose own open links fill the table gets no new one until one ends. What the node itself
+  sent, and its own links, are not given up for a neighbour's. An announce for which no path may be given up
+  (see "Path table pressure") is dropped, and so is a path request whose answer finds the announce queue full
+  of announces that are no farther away.
 - Egress control covers every TCP connection, shared-instance clients included, as in the reference: one that
   stops reading has its packets dropped after about three seconds and is closed after twelve.
 - Not provided: the reference's SQLite storage (this implementation keeps its own
