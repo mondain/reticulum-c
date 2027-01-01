@@ -1484,7 +1484,7 @@ static void links_on_a_page(void) {
   snprintf(r->name, sizeof(r->name), "links.git");
   snprintf(r->path, sizeof(r->path), "%.90s/g/links.git", root);
   sh("git init -q --bare -b main %s && cd %s && b=$(printf target | git hash-object -w --stdin) && "
-     "c=$(seq -f \"120000 blob $b\tl%%04g\" 1 1005 | git mktree | xargs git -c user.name=t -c user.email=t@t commit-tree -m links) && "
+     "c=$(i=1; while [ $i -le 1005 ]; do printf '120000 blob %%s\\tl%%04d\\n' $b $i; i=$((i+1)); done | git mktree | xargs git -c user.name=t -c user.email=t@t commit-tree -m links) && "
      "git update-ref refs/heads/main $c",
      r->path, r->path);
   sh("mkdir %s/bin && printf '#!/bin/sh\\necho \"$1\" >> %s/calls\\nexec %%s \"$@\"\\n' \"$(command -v git)\" > %s/bin/git && "
