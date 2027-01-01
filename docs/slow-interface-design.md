@@ -1,7 +1,8 @@
 # A slow interface must not hold up the node: design
 
-Status: draft for approval. Nothing in this document has been built. The numbers come from a
-measuring program and a trial copy of `src/host_posix.c`, both thrown away.
+Status: approved and built 2027-01-01 (all five rules); not yet run on a real radio. What came out differently is
+under "As built". The numbers come from a measuring program and a trial copy of
+`src/host_posix.c`, both thrown away.
 
 ## The problem
 
@@ -125,6 +126,23 @@ rate. It did not cover a real radio, the part of rule 1 for fast interfaces, or 
 - Someone with many connections to the node gets a share for each.
 - Air time is still finite: a flood gets what the others leave. Only the other interfaces, and a share for each
   sender, are protected.
+
+## As built
+
+- **Rule 1, guessed bit rates.** KISS and AX.25 interfaces without a configured bit rate count as slow, and a serial
+  line without one is judged by its baud rate. The host otherwise takes 10 Mbit/s for them.
+- **Rule 1, what counts as waiting.** The host spaces packets by the bit rate. Below about 4 Mbit/s that counts against the
+  quarter of a second. At the 10 Mbit/s guessed for TCP and UDP it does not: the next packet may go a millisecond
+  later, so a busy connection loses nothing by it.
+- **Rule 4, very slow radios.** The limit is 60 seconds or the time of four full packets, whichever is longer. It
+  matters below 267 bit/s, where a transfer's smallest usual window would otherwise never fit.
+- **Station identification.** The queue of a busy radio is full again before the call sign gets a place, so it was
+  never sent for as long as the load lasted. It now takes the place of the busiest sender's newest packet, and goes
+  out next.
+- **Transfers.** 21 loads of three or four transfers at once at 1200 to 5469 bit/s, in simulated time: 67 of
+  78 files complete with the old code and with the new one, in 6791 and 6556 seconds altogether. Single loads
+  differ in both directions. One or two transfers at once take the same time as before, and so do three at
+  250 kbit/s.
 
 ## Tests
 

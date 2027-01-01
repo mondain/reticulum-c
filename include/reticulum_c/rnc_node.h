@@ -489,6 +489,11 @@ rnc_result rnc_node_known_export(const rnc_node *node, void *output,
 rnc_result rnc_node_known_import(rnc_node *node, const void *input,
                                  size_t size);
 rnc_result rnc_node_poll(rnc_node *node, rnc_node_event *event);
+/* On whose account the event was made that rnc_node_poll gave last: the interface whose packet caused it, 0 for the
+ * node itself (and the application on it), or RNC_NODE_SOURCE_SCHEDULE for an announce or an answer to a path request
+ * that waited for its turn. A host with more to send than an interface takes can share the interface by it. */
+#define RNC_NODE_SOURCE_SCHEDULE 0xffffffffu
+uint32_t rnc_node_event_source(const rnc_node *node);
 /* Bind a locally owned link before routing its packets (initiator or
  * responder). Transit links are installed by forwarded requests and activated
  * only after a valid destination proof on the expected interface/hop count. */
