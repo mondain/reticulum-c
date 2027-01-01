@@ -329,6 +329,72 @@ static void config_entries(void) {
         strstr(out, "target_host = example.org"));
   CHECK(rnc_discovery_config_entry(&i, 1, out, 20) == RNC_NO_SPACE);
 }
+/* an announce with these settings, stamped for a requirement of 1, read back */
+static rnc_result announced(const rnc_discovery_info *info, rnc_discovery_info *got) {
+  uint8_t data[1024], stamp[32];
+  size_t n;
+  unsigned value;
+  CHECK(rnc_discovery_announce_data(info, 1, NULL, rng, NULL, data, sizeof(data), &n) == RNC_OK);
+  return rnc_discovery_parse(data, n, 1, NULL, got, stamp, &value);
+}
+/* Text from an announce ends up in a configuration entry to paste and on a terminal: nobody gets to add lines to the
+ * one, or to send escape sequences to the other. */
+static void hostile_text(void) {
+  static const char *const bad[] = {"a\n[[x]]\n  type = PipeInterface", "a\rb",      "a\x1b[2Jb",      "a\x0b" "b",
+                                    "a\x7f" "b",                        "a\xc2\x85" "b", "a\xc2\x9b" "2Jb", "a\xe2\x80\xa8" "b",
+                                    "a\xe2\x80\xa9" "b"};
+  static const char *const good[] = {"secret", "a b\tc", "pass = # \"x\"", "gr\xc3\xbc\xc3\x9f", "\xe2\x80\x9equoted\xe2\x80\x9c", "\xc2\xa0"};
+  size_t i, k;
+  for (i = 0; i < sizeof(bad) / sizeof(*bad) + sizeof(good) / sizeof(*good); i++) {
+    const int is_bad = i < sizeof(bad) / sizeof(*bad);
+    const char *text = is_bad ? bad[i] : good[i - sizeof(bad) / sizeof(*bad)];
+    for (k = 0; k < 5; k++) {
+      rnc_discovery_info info, got;
+      rnc_discovery_record rec, back;
+      char entry[768];
+      uint8_t packed[RNC_DISCOVERY_RECORD_MAX];
+      size_t n;
+      char *field;
+      if (k == 3)
+        kiss_info(&info);
+      else
+        backbone_info(&info);
+      field = k == 0 ? info.ifac_netname : k == 1 ? info.ifac_netkey : k == 2 ? info.impl_name : k == 3 ? info.modulation : info.reachable_on;
+      if (strlen(text) >= (k == 2 ? sizeof(info.impl_name) : sizeof(info.modulation)))
+        continue;
+      if (k == 4) { /* the zone of an IPv6 address may be anything */
+        if (!is_bad)
+          continue;
+        (void)snprintf(info.reachable_on, sizeof(info.reachable_on), "fe80::1%%%s", text);
+      } else
+        strcpy(field, text);
+      CHECK(announced(&info, &got) == (is_bad ? RNC_PROTOCOL : RNC_OK));
+      if (k != 2) /* the entry does not name the implementation */
+        CHECK((rnc_discovery_config_entry(&info, 1, entry, sizeof(entry)) == RNC_OK) == !is_bad);
+      record_for("backbone", &rec); /* nor is it read back from a file an older version stored */
+      rec.info = info;
+      CHECK(rnc_discovery_record_pack(&rec, packed, sizeof(packed), &n) == RNC_OK);
+      CHECK((rnc_discovery_record_unpack(packed, n, &back) == RNC_OK) == !is_bad);
+    }
+    { /* a name is cleaned, as the reference does with other characters */
+      rnc_discovery_info info, got;
+      char entry[768];
+      size_t lines = 0;
+      const char *at;
+      if (!is_bad)
+        continue;
+      backbone_info(&info);
+      (void)snprintf(info.name, sizeof(info.name), "%s", text);
+      CHECK(announced(&info, &got) == RNC_OK);
+      for (at = got.name; *at; at++)
+        CHECK((unsigned char)*at >= 0x20 && (unsigned char)*at < 0x7f);
+      CHECK(rnc_discovery_config_entry(&got, 1, entry, sizeof(entry)) == RNC_OK);
+      for (at = entry; *at; at++)
+        lines += *at == '\n';
+      CHECK(lines == 5);
+    }
+  }
+}
 static void sealing(void) {
   uint8_t packed[512], material[32], stamp[32], cursor[32] = {0}, data[1024],
           *block, out[32];
@@ -391,6 +457,8 @@ int main(int argc, char **argv) {
     record_unpack();
   else if (!strcmp(argv[1], "record_status"))
     record_status();
+  else if (!strcmp(argv[1], "hostile_text"))
+    hostile_text();
   else if (!strcmp(argv[1], "config_entries"))
     config_entries();
   else

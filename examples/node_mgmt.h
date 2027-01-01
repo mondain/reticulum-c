@@ -192,10 +192,6 @@ static int mgmt_start(const config *c, const rnc_identity *id, rnc_node *node,
     if (!mgmt.requester)
       goto fail;
   }
-  mgmt.host = host;
-  mgmt.node = node;
-  mgmt.settings = *c;
-  mgmt.identity = id;
   mgmt.started = monotonic_ms();
   if (c->remote_management) {
     if (rnc_node_add_destination(node, id, "rnstransport.remote.management",

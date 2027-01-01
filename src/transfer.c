@@ -41,6 +41,7 @@ typedef struct conn {
   stream_out out;
 } conn;
 static int metadata_name(const uint8_t *meta, size_t size, const uint8_t **name, size_t *n);
+static void stream_in_close(stream_in *in, int complete);
 static rnc_result stream_begin(void *context, const uint8_t *metadata, size_t metadata_size, uint64_t total) {
   stream_in *in = context;
   const uint8_t *name;
@@ -48,6 +49,9 @@ static rnc_result stream_begin(void *context, const uint8_t *metadata, size_t me
   rnc_result r;
   if (!metadata || !metadata_name(metadata, metadata_size, &name, &n))
     return RNC_PROTOCOL;
+  stream_in_close(in, 0); /* a link may bring one file after another; each has its own handle */
+  in->opened = in->closed = 0;
+  in->file = NULL;
   memcpy(in->name, name, n);
   in->name_size = n;
   in->size = total;
@@ -439,6 +443,27 @@ static void listener_requests(rnc_transfer_listener *l, listener_slot *s,
   }
 }
 /* Admit a plain (non-request) Resource advertisement if the sender is allowed. */
+/* Hands a file that has arrived in full to the application, or tells it that one will not. */
+static void listener_received(rnc_transfer_listener *l, listener_slot *s) {
+  rnc_resource_event re;
+  while (rnc_resource_poll(s->c.rx, &re) == RNC_OK)
+    if (l->config.stream.write) {
+      if (re.type == RNC_RESOURCE_COMPLETE)
+        stream_in_close(&s->c.in, 1);
+      else if (re.type == RNC_RESOURCE_FAILED)
+        stream_in_close(&s->c.in, 0);
+    } else if (re.type == RNC_RESOURCE_COMPLETE && l->config.received) {
+      uint8_t *data = NULL, name[RNC_TRANSFER_NAME_MAX];
+      size_t size = 0, name_size = 0;
+      if (take_file(&s->c, &data, &size, name, &name_size)) {
+        (void)l->config.received(l->config.context,
+                                 s->identified ? s->remote : NULL, name,
+                                 name_size, data, size);
+        rnc_cleanse(data, size);
+        free(data);
+      }
+    }
+}
 static rnc_result listener_dispatch(rnc_transfer_listener *l, listener_slot *s,
                                     const rnc_link_event *le, uint64_t now) {
   rnc_result r = rnc_service_input(s->c.service, le, now);
@@ -448,6 +473,7 @@ static rnc_result listener_dispatch(rnc_transfer_listener *l, listener_slot *s,
     if (!authorized(l, s))
       return RNC_OK;
     s->last_use = ++l->order;
+    listener_received(l, s); /* the file before this one may have been completed just now */
     return rnc_resource_accept(s->c.rx, le->data, le->size, now);
   }
   if (le->type == RNC_LINK_PACKET || le->type == RNC_LINK_RESOURCE_PACKET) {
@@ -500,23 +526,7 @@ rnc_result rnc_transfer_listener_tick(rnc_transfer_listener *l,
       (void)rnc_service_pump(s->c.service, now_ms);
       (void)rnc_service_tick(s->c.service, now_ms);
       listener_requests(l, s, now_ms);
-      while (rnc_resource_poll(s->c.rx, &re) == RNC_OK)
-        if (l->config.stream.write) {
-          if (re.type == RNC_RESOURCE_COMPLETE)
-            stream_in_close(&s->c.in, 1);
-          else if (re.type == RNC_RESOURCE_FAILED)
-            stream_in_close(&s->c.in, 0);
-        } else if (re.type == RNC_RESOURCE_COMPLETE && l->config.received) {
-          uint8_t *data = NULL, name[RNC_TRANSFER_NAME_MAX];
-          size_t size = 0, name_size = 0;
-          if (take_file(&s->c, &data, &size, name, &name_size)) {
-            (void)l->config.received(l->config.context,
-                                     s->identified ? s->remote : NULL, name,
-                                     name_size, data, size);
-            rnc_cleanse(data, size);
-            free(data);
-          }
-        }
+      listener_received(l, s);
       while (rnc_resource_poll(s->c.tx, &re) == RNC_OK)
         if (re.type == RNC_RESOURCE_COMPLETE || re.type == RNC_RESOURCE_FAILED)
           stream_out_release(&s->c.out);
@@ -845,6 +855,8 @@ rnc_result rnc_transfer_client_tick(rnc_transfer_client *c,
         rnc_result r = rnc_service_input(j->c.service, &le, now_ms);
         if (r == RNC_AGAIN && le.type == RNC_LINK_PACKET && le.context == 2) {
           if (j->kind == JOB_FETCH)
+            job_resource_events(j, j->c.rx, now_ms);
+          if (j->kind == JOB_FETCH && !j->finished) /* one file was asked for */
             (void)rnc_resource_accept(j->c.rx, le.data, le.size, now_ms);
         } else if (r == RNC_AGAIN) {
           (void)rnc_resource_input(j->c.rx, &le, now_ms);

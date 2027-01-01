@@ -734,6 +734,140 @@ static void full_listener(void) {
     teardown(&n);
   }
 }
+/* Two files one after the other on the same link, and then a third that the link closes in the middle of: each is
+ * opened, written and closed on its own. */
+static void stream_same_link(void) {
+  static const char *const names[3] = {"one.bin", "two.bin", "three.bin"};
+  net n;
+  rnc_route route;
+  rnc_link *l = rnc_link_new(rng, NULL);
+  rnc_resource *tx;
+  rnc_resource_event re;
+  unsigned i, sent = 0, done = 0;
+  const uint64_t size = 1500000; /* more than one segment, so the third can be caught in the middle */
+  stream_reset(size);
+  listener_streams = 1;
+  setup(&n, 2, 0);
+  listener_streams = 0;
+  tx = l ? rnc_resource_new_streaming(l, 6000000, rng, NULL) : NULL;
+  CHECK(tx && rnc_node_lookup(n.client, n.destination, n.now, &route) == RNC_OK);
+  CHECK(rnc_link_open(l, &route.announce, n.now) == RNC_OK);
+  for (i = 0; i < 200000 && !(sent == 3 && listener_log.next > 0); i++) {
+    rnc_node_event e;
+    rnc_link_event le;
+    n.now += 1;
+    CHECK(rnc_node_tick(n.client, UNIX, n.now) == RNC_OK && rnc_node_tick(n.server, UNIX, n.now) == RNC_OK);
+    CHECK(rnc_transfer_listener_tick(n.listener, UNIX, n.now) == RNC_OK);
+    (void)rnc_link_tick(l, n.now);
+    if (rnc_link_is_active(l)) {
+      if (sent == done && sent < 3) { /* {"name": name}, the metadata of a file */
+        uint8_t meta[64] = {0x81, 0xa4, 'n', 'a', 'm', 'e', 0xc4};
+        rnc_resource_options o = {0};
+        meta[7] = (uint8_t)strlen(names[sent]);
+        memcpy(meta + 8, names[sent], meta[7]);
+        o.metadata = meta;
+        o.metadata_size = 8u + meta[7];
+        listener_log.next = 0;
+        CHECK(rnc_resource_send_stream(tx, source_read, NULL, size, &o, n.now) == RNC_OK);
+        sent++;
+      }
+      (void)rnc_resource_pump(tx, n.now);
+      (void)rnc_resource_tick(tx, n.now);
+      while (rnc_resource_poll(tx, &re) == RNC_OK) {
+        CHECK(re.type != RNC_RESOURCE_FAILED);
+        if (re.type == RNC_RESOURCE_COMPLETE) {
+          done++;
+          CHECK(listener_log.opens == done && listener_log.next == size && !listener_log.pattern_mismatch);
+          CHECK(listener_log.name_size == strlen(names[done - 1]) &&
+                !memcmp(listener_log.name, names[done - 1], listener_log.name_size));
+        }
+      }
+    }
+    while (rnc_link_poll(l, &le) == RNC_OK)
+      if (le.type != RNC_LINK_SEND)
+        (void)rnc_resource_input(tx, &le, n.now);
+      else {
+        CHECK(rnc_node_input(n.server, 1, &le.packet, UNIX, n.now) == RNC_OK);
+        while (rnc_node_poll(n.server, &e) == RNC_OK)
+          if (e.type == RNC_NODE_LOCAL) {
+            (void)rnc_transfer_listener_input(n.listener, &e, UNIX, n.now);
+            CHECK(rnc_transfer_listener_tick(n.listener, UNIX, n.now) == RNC_OK);
+          } else if (e.type == RNC_NODE_SEND)
+            (void)rnc_link_input(l, &e.packet, n.now);
+      }
+    while (rnc_node_poll(n.server, &e) == RNC_OK)
+      if (e.type == RNC_NODE_SEND)
+        (void)rnc_link_input(l, &e.packet, n.now);
+  }
+  CHECK(sent == 3 && done == 2 && listener_log.opens == 3);
+  CHECK(listener_log.closes == 2 && listener_log.completes == 2);
+  rnc_resource_free(tx);
+  rnc_link_free(l);
+  teardown(&n); /* the third is abandoned with the listener */
+  CHECK(listener_log.closes == 3 && listener_log.abandoned == 1);
+}
+/* The next file is advertised before the listener had a moment to hand over the one that just arrived: both count. */
+static void stream_early_next(void) {
+  net n;
+  rnc_route route;
+  rnc_link *l = rnc_link_new(rng, NULL);
+  rnc_resource *tx[2];
+  rnc_resource_options o = {0};
+  static const uint8_t meta[] = {0x81, 0xa4, 'n', 'a', 'm', 'e', 0xc4, 1, 'f'};
+  unsigned i, started = 0;
+  const uint64_t size = 200;
+  o.metadata = meta;
+  o.metadata_size = sizeof(meta);
+  stream_reset(size);
+  listener_streams = 1;
+  setup(&n, 2, 0);
+  listener_streams = 0;
+  CHECK(l && (tx[0] = rnc_resource_new_streaming(l, 6000000, rng, NULL)) != NULL &&
+        (tx[1] = rnc_resource_new_streaming(l, 6000000, rng, NULL)) != NULL);
+  CHECK(rnc_node_lookup(n.client, n.destination, n.now, &route) == RNC_OK);
+  CHECK(rnc_link_open(l, &route.announce, n.now) == RNC_OK);
+  for (i = 0; i < 2000 && listener_log.opens < 2; i++) {
+    rnc_node_event e;
+    rnc_link_event le;
+    n.now += 1;
+    CHECK(rnc_node_tick(n.client, UNIX, n.now) == RNC_OK && rnc_node_tick(n.server, UNIX, n.now) == RNC_OK);
+    (void)rnc_link_tick(l, n.now);
+    if (rnc_link_is_active(l) && !started) {
+      CHECK(rnc_resource_send_stream(tx[0], source_read, NULL, size, &o, n.now) == RNC_OK);
+      started = 1;
+    }
+    (void)rnc_resource_pump(tx[0], n.now);
+    while (rnc_link_poll(l, &le) == RNC_OK)
+      if (le.type == RNC_LINK_SEND) {
+        if (le.packet.context == 1 && started == 1) { /* the only part of the first file */
+          CHECK(rnc_resource_send_stream(tx[1], source_read, NULL, size, &o, n.now) == RNC_OK);
+          CHECK(rnc_resource_pump(tx[1], n.now) == RNC_OK);
+          started = 2;
+        }
+        CHECK(rnc_node_input(n.server, 1, &le.packet, UNIX, n.now) == RNC_OK);
+      } else {
+        (void)rnc_resource_input(tx[0], &le, n.now);
+        (void)rnc_resource_input(tx[1], &le, n.now);
+      }
+    if (started == 2)
+      (void)rnc_resource_pump(tx[1], n.now);
+    while (rnc_node_poll(n.server, &e) == RNC_OK)
+      if (e.type == RNC_NODE_LOCAL)
+        (void)rnc_transfer_listener_input(n.listener, &e, UNIX, n.now);
+      else if (e.type == RNC_NODE_SEND)
+        (void)rnc_link_input(l, &e.packet, n.now);
+    listener_log.next = listener_log.opens > listener_log.closes ? listener_log.next : 0;
+    CHECK(rnc_transfer_listener_tick(n.listener, UNIX, n.now) == RNC_OK);
+    while (rnc_node_poll(n.server, &e) == RNC_OK)
+      if (e.type == RNC_NODE_SEND)
+        (void)rnc_link_input(l, &e.packet, n.now);
+  }
+  CHECK(started == 2 && listener_log.opens == 2 && listener_log.completes >= 1 && !listener_log.abandoned);
+  rnc_resource_free(tx[0]);
+  rnc_resource_free(tx[1]);
+  rnc_link_free(l);
+  teardown(&n);
+}
 int main(int argc, char **argv) {
   CHECK(argc == 2);
   if (!strcmp(argv[1], "send"))
@@ -766,6 +900,10 @@ int main(int argc, char **argv) {
     stream_fetch_big();
   else if (!strcmp(argv[1], "stream_memory_client"))
     stream_memory_client();
+  else if (!strcmp(argv[1], "stream_same_link"))
+    stream_same_link();
+  else if (!strcmp(argv[1], "stream_early_next"))
+    stream_early_next();
   else if (!strcmp(argv[1], "stream_failure"))
     stream_failure();
   else if (!strcmp(argv[1], "stream_fetch_refused"))

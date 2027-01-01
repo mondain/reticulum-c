@@ -195,7 +195,7 @@ if(BUILD_TESTING)
     endforeach()
     add_executable(test_transfer tests/test_transfer.c)
     target_link_libraries(test_transfer PRIVATE reticulum_c)
-    foreach(case send large denied fetch refused unavailable no_compress arguments large_mtu stream_send stream_send_small stream_fetch stream_memory_client stream_failure stream_fetch_refused full_listener stream_arguments)
+    foreach(case send large denied fetch refused unavailable no_compress arguments large_mtu stream_send stream_send_small stream_fetch stream_memory_client stream_failure stream_same_link stream_early_next stream_fetch_refused full_listener stream_arguments)
         add_test(NAME reticulum_transfer_${case} COMMAND test_transfer ${case})
     endforeach()
     foreach(case stream_send_big stream_fetch_big)
@@ -224,7 +224,7 @@ if(BUILD_TESTING)
     endforeach()
     add_executable(test_discovery tests/test_discovery.c)
     target_link_libraries(test_discovery PRIVATE reticulum_c)
-    foreach(case packing parsing encryption helpers seal record_pack record_unpack record_status config_entries autoconnect_version)
+    foreach(case packing parsing encryption helpers seal record_pack record_unpack record_status config_entries hostile_text autoconnect_version)
         add_test(NAME reticulum_discovery_${case} COMMAND test_discovery ${case})
     endforeach()
     add_executable(test_log tests/test_log.c)
@@ -609,7 +609,7 @@ if(UNIX AND RNC_BUILD_HOST AND RNC_HAVE_OPENSSL)
             add_test(NAME reticulum_sh_line COMMAND test_sh_line)
             add_executable(test_node_process tests/test_node_process.c)
             target_link_libraries(test_node_process PRIVATE reticulum_c_host OpenSSL::Crypto)
-            foreach(case cli panic backbone_device mtu network shared blackhole management sources probe netid disc_announce disc_listen disc_autoconnect logging tunnel_persist stamper stamper_shutdown stamper_requests)
+            foreach(case cli panic backbone_device mtu network shared blackhole management sources probe netid disc_announce disc_listen disc_full disc_local disc_reload disc_autoconnect logging tunnel_persist stamper stamper_shutdown stamper_requests)
                 add_test(NAME reticulum_node_process_${case} COMMAND test_node_process
                     $<TARGET_FILE:reticulum-c-node> ${case})
             endforeach()
@@ -619,6 +619,11 @@ if(UNIX AND RNC_BUILD_HOST AND RNC_HAVE_OPENSSL)
             add_test(NAME reticulum_node_process_sh_tools COMMAND test_node_process
                 $<TARGET_FILE:reticulum-c-node> sh_tools $<TARGET_FILE:reticulum-c-sh>)
             set_tests_properties(reticulum_node_process_sh_tools PROPERTIES LABELS network TIMEOUT 120)
+            foreach(case read stuck closed)
+                add_test(NAME reticulum_node_process_sh_input_${case} COMMAND test_node_process
+                    $<TARGET_FILE:reticulum-c-node> sh_input $<TARGET_FILE:reticulum-c-sh> ${case})
+                set_tests_properties(reticulum_node_process_sh_input_${case} PROPERTIES LABELS network TIMEOUT 180)
+            endforeach()
             add_test(NAME reticulum_node_process_x_tools COMMAND test_node_process
                 $<TARGET_FILE:reticulum-c-node> x_tools $<TARGET_FILE:reticulum-c-x>)
             set_tests_properties(reticulum_node_process_x_tools PROPERTIES LABELS network TIMEOUT 120)
@@ -712,7 +717,7 @@ if(UNIX AND RNC_BUILD_HOST AND RNC_HAVE_OPENSSL)
             endif()
             set_tests_properties(reticulum_node_process_network reticulum_node_process_backbone_device reticulum_node_process_shared
                 reticulum_node_process_management
-                reticulum_node_process_sources reticulum_node_process_probe reticulum_node_process_netid reticulum_node_process_disc_announce reticulum_node_process_disc_listen reticulum_node_process_disc_autoconnect reticulum_node_process_logging reticulum_node_process_tunnel_persist reticulum_node_process_stamper reticulum_node_process_stamper_shutdown reticulum_node_process_stamper_requests
+                reticulum_node_process_sources reticulum_node_process_probe reticulum_node_process_netid reticulum_node_process_disc_announce reticulum_node_process_disc_listen reticulum_node_process_disc_full reticulum_node_process_disc_local reticulum_node_process_disc_reload reticulum_node_process_disc_autoconnect reticulum_node_process_logging reticulum_node_process_tunnel_persist reticulum_node_process_stamper reticulum_node_process_stamper_shutdown reticulum_node_process_stamper_requests
                 PROPERTIES LABELS network TIMEOUT 60)
             if(RNC_INTEROP_TESTS)
                 add_test(NAME reticulum_node_process_rns COMMAND ${CMAKE_COMMAND} -E env

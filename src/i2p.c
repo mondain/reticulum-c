@@ -1,3 +1,4 @@
+#include "crypto_backend.h"
 #include <reticulum_c/rnc_i2p.h>
 #include <string.h>
 
@@ -110,12 +111,12 @@ rnc_result rnc_i2p_private_to_public(const char *private_key, char *out,
   uint8_t key[1024];
   size_t n, destination;
   rnc_result r = rnc_i2p_b64_decode(private_key, key, sizeof(key), &n);
-  if (r != RNC_OK)
-    return r;
-  r = rnc_i2p_destination_size(key, n, &destination);
-  if (r != RNC_OK)
-    return r;
-  return rnc_i2p_b64_encode(key, destination, out, capacity);
+  if (r == RNC_OK)
+    r = rnc_i2p_destination_size(key, n, &destination);
+  if (r == RNC_OK)
+    r = rnc_i2p_b64_encode(key, destination, out, capacity);
+  rnc_cleanse(key, sizeof(key)); /* the private part was in it */
+  return r;
 }
 
 /* Next blank-separated token of the reply, honouring double quotes after '='.

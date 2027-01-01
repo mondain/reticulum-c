@@ -5,6 +5,7 @@
 #include <reticulum_c/rnc_discovery.h>
 #include <arpa/inet.h>
 #include <dirent.h>
+#include <netdb.h>
 #include <poll.h>
 #include <sys/wait.h>
 #define DISCOVERY_IMPL_NAME "reticulum-c"
@@ -427,6 +428,12 @@ static int discovered_load(void) {
       continue; /* a corrupt file is left for the user to look at */
     for (slot = 0; slot < DISCOVERED_MAX && disc.table[slot].used; ++slot) {
     }
+#ifdef __APPLE__
+    (void)rnc_discovery_config_entry(&rec.info, 0, rec.config_entry, sizeof(rec.config_entry));
+#else /* written anew: what an older version stored may hold more than its settings */
+    if (rnc_discovery_config_entry(&rec.info, 1, rec.config_entry, sizeof(rec.config_entry)) != RNC_OK)
+      rec.config_entry[0] = 0;
+#endif
     if (slot < DISCOVERED_MAX) {
       disc.table[slot].used = 1;
       disc.table[slot].record = rec;
@@ -471,21 +478,47 @@ static int discovered_remove_reason(const discovered_entry *e, double now,
     return 1;
   return 0;
 }
+static void discovered_forget(size_t i) {
+  char path[1300];
+  if (disc.storage[0]) {
+    discovered_path(path, sizeof(path), &disc.table[i].record.info);
+    (void)unlink(path);
+  }
+  disc.table[i].used = 0;
+}
 /* Drops entries the reference would drop when listing. */
 static void discovered_prune(uint64_t unix_seconds) {
   size_t i;
+  for (i = 0; i < DISCOVERED_MAX; ++i)
+    if (disc.table[i].used &&
+        discovered_remove_reason(&disc.table[i], (double)unix_seconds,
+                                 &mgmt.settings, mgmt.node, unix_seconds))
+      discovered_forget(i);
+}
+/* A place in a full table. Someone who announces many interfaces must not keep others out, nor push out the ones
+ * that are there to stay: first go those never heard again, then those of the network with the most entries, then
+ * the one not heard for the longest time. */
+static size_t discovered_make_room(uint64_t unix_seconds) {
+  size_t i, k, worst = DISCOVERED_MAX, worst_count = 0;
+  discovered_prune(unix_seconds);
+  for (i = 0; i < DISCOVERED_MAX; ++i)
+    if (!disc.table[i].used)
+      return i;
   for (i = 0; i < DISCOVERED_MAX; ++i) {
-    char path[1300];
-    if (!disc.table[i].used ||
-        !discovered_remove_reason(&disc.table[i], (double)unix_seconds,
-                                  &mgmt.settings, mgmt.node, unix_seconds))
-      continue;
-    if (disc.storage[0]) {
-      discovered_path(path, sizeof(path), &disc.table[i].record.info);
-      (void)unlink(path);
+    const rnc_discovery_record *r = &disc.table[i].record, *w;
+    size_t count = 0;
+    for (k = 0; k < DISCOVERED_MAX; ++k)
+      count += !memcmp(disc.table[k].record.network_id, r->network_id, 16);
+    w = worst < DISCOVERED_MAX ? &disc.table[worst].record : NULL;
+    if (!w || (!r->heard_count && w->heard_count) ||
+        (!r->heard_count == !w->heard_count &&
+         (count > worst_count || (count == worst_count && r->last_heard < w->last_heard)))) {
+      worst = i;
+      worst_count = count;
     }
-    disc.table[i].used = 0;
   }
+  discovered_forget(worst);
+  return worst;
 }
 /* Handles an announce event from the node: stores it if it is a valid, stamped
  * discovery announce from an authorised network. */
@@ -547,7 +580,7 @@ static void discovery_heard(const rnc_node_event *event, uint64_t unix_seconds) 
   } else if (empty < DISCOVERED_MAX)
     slot = empty;
   else
-    return; /* table full; pruning frees slots on the next listing */
+    slot = discovered_make_room(unix_seconds);
   disc.table[slot].used = 1;
   disc.table[slot].record = rec;
   discovered_save(&rec);
@@ -634,6 +667,34 @@ static int is_yggdrasil(const char *address) {
   struct in6_addr a;
   return inet_pton(AF_INET6, address, &a) == 1 && (a.s6_addr[0] & 0xfe) == 0x02;
 }
+/* This machine itself, in any form that leads there: an announcement must not make the daemon talk to a service that
+ * only listens locally. The resolver is asked, without a lookup, since it also takes forms such as 127.1 and 0x7f.1. */
+static int is_local_address(const char *address) {
+  struct addrinfo hints = {0}, *found = NULL;
+  struct in6_addr a6;
+  char text[130];
+  size_t n;
+  (void)snprintf(text, sizeof(text), "%s", address);
+  n = strlen(text);
+  if (strchr(text, ':')) {
+    text[strcspn(text, "%")] = 0;
+    if (inet_pton(AF_INET6, text, &a6) != 1)
+      return 0;
+    if (IN6_IS_ADDR_V4MAPPED(&a6) || IN6_IS_ADDR_V4COMPAT(&a6))
+      return a6.s6_addr[12] == 127 || a6.s6_addr[12] == 0;
+    return IN6_IS_ADDR_LOOPBACK(&a6) || IN6_IS_ADDR_UNSPECIFIED(&a6);
+  }
+  while (n && text[n - 1] == '.')
+    text[--n] = 0;
+  hints.ai_family = AF_INET;
+  hints.ai_flags = AI_NUMERICHOST;
+  if (!getaddrinfo(text, NULL, &hints, &found) && found) {
+    const uint32_t ip = ntohl(((const struct sockaddr_in *)(const void *)found->ai_addr)->sin_addr.s_addr);
+    freeaddrinfo(found);
+    return ip >> 24 == 127 || ip >> 24 == 0;
+  }
+  return !strcasecmp(text, "localhost") || (n > 10 && !strcasecmp(text + n - 10, ".localhost"));
+}
 static int autoconnect_name_taken(const char *name) {
   size_t i;
   rnc_host_status st;
@@ -664,9 +725,8 @@ static void autoconnect(const rnc_discovery_record *rec) {
       !strcmp(info->reachable_on + strlen(info->reachable_on) - 6, ".onion"))
     return; /* would need Tor */
   if (!c->autoconnect_allow_local &&
-      (!strcmp(info->reachable_on, "127.0.0.1") ||
-       !strcmp(info->reachable_on, "0.0.0.0")))
-    return; /* the reference refuses these as invalid targets */
+      is_local_address(info->reachable_on))
+    return; /* the reference refuses 127.0.0.1 and 0.0.0.0 as invalid targets */
   for (slot = 0; slot < 16 && disc.ac[slot].used; ++slot) {
   }
   if (slot == 16)

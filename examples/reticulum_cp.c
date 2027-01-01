@@ -15,6 +15,7 @@
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE 1
 #endif
+#include "safe_text.h"
 #include "tool_stamps.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -68,6 +69,13 @@ static int hex_decode(const char *text, uint8_t *out, size_t size) {
     out[i] = (uint8_t)v;
   }
   return 1;
+}
+
+/* A name or path for a message: the other side may have chosen it. Good until the next call. */
+static const char *shown(const char *name) {
+  static char text[PATH_MAX + 16];
+  (void)snprintf(text, sizeof(text), "%s", name);
+  return safe_text(text);
 }
 
 /* ---- file handling ------------------------------------------------------ */
@@ -125,7 +133,7 @@ static rnc_result rx_open(void *context, const uint8_t *identity_hash, const uin
   }
   if (snprintf(in->temp, sizeof(in->temp), "%s/.rncp-XXXXXX", opt.saved_dir) >= (int)sizeof(in->temp) ||
       (in->fd = mkstemp(in->temp)) < 0) {
-    fprintf(stderr, "Could not save %s: %s\n", in->name, strerror(errno));
+    fprintf(stderr, "Could not save %s: %s\n", shown(in->name), strerror(errno));
     free(in);
     return RNC_STATE;
   }
@@ -142,7 +150,7 @@ static rnc_result rx_write(void *file, uint64_t offset, const void *data, size_t
   while (size) {
     ssize_t n = pwrite(in->fd, p, size, (off_t)offset);
     if (n <= 0) {
-      fprintf(stderr, "Could not write %s: %s\n", in->name, strerror(errno));
+      fprintf(stderr, "Could not write %s: %s\n", shown(in->name), strerror(errno));
       return RNC_STATE;
     }
     p += n;
@@ -195,7 +203,7 @@ static void rx_close(void *file, int complete) {
     if (complete)
       save_failed = 1;
   } else if (!place(in, saved, sizeof(saved))) {
-    fprintf(stderr, "Could not save %s: %s\n", in->name, strerror(errno));
+    fprintf(stderr, "Could not save %s: %s\n", shown(in->name), strerror(errno));
     (void)unlink(in->temp);
     save_failed = 1;
   } else {
@@ -204,7 +212,7 @@ static void rx_close(void *file, int complete) {
       print_hex(in->from, 16);
       fputs(">\n", stdout);
     }
-    printf(in->listening ? "Saved received file to %s\n" : "Saved fetched file to %s\n", saved);
+    printf(in->listening ? "Saved received file to %s\n" : "Saved fetched file to %s\n", shown(saved));
     fflush(stdout);
   }
   free(in);
@@ -307,7 +315,7 @@ static int resolve_fetch(const uint8_t *path, size_t path_size, char file[PATH_M
              !normalise(expanded, file, PATH_MAX))
     return RNC_FETCH_NOT_FOUND;
   if (stat(file, &st) || !S_ISREG(st.st_mode)) {
-    printf("Client-requested file not found: %s\n", file);
+    printf("Client-requested file not found: %s\n", shown(file));
     return RNC_FETCH_NOT_FOUND;
   }
   return RNC_FETCH_FOUND;
@@ -338,7 +346,7 @@ static int on_fetch(void *context, const uint8_t *path, size_t path_size,
   if (source->name_size > RNC_TRANSFER_NAME_MAX)
     source->name_size = RNC_TRANSFER_NAME_MAX;
   memcpy(source->name, base, source->name_size);
-  printf("Sending file %s to client\n", file);
+  printf("Sending file %s to client\n", shown(file));
   fflush(stdout);
   return RNC_FETCH_FOUND;
 }

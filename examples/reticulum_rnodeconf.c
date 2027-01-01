@@ -968,6 +968,7 @@ int main(int argc, char **argv) {
     int parsed = parse_eeprom(&r);
     if (parsed < 0) {
       puts("EEPROM checksum mismatch");
+      free(r.eeprom);
       close(r.fd);
       return 1;
     }
@@ -975,7 +976,12 @@ int main(int argc, char **argv) {
   if (opt.config) {
     (void)send_byte(&r, CMD_CFG_READ, 0x00);
     listen_for(&r, 3000, cfg_done);
-    show_config(&r, opt.show_psk);
+    if (r.eeprom && r.eeprom_size > ADDR_CONF_WCHN)
+      show_config(&r, opt.show_psk);
+    else { /* the answer was too short to hold the settings */
+      puts("Could not read the device configuration");
+      rc = 1;
+    }
     leave(&r);
   }
   if (apply_settings(&r))
