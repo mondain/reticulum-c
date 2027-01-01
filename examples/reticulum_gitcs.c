@@ -348,18 +348,23 @@ static int utf8_ok(const uint8_t *s, size_t n) {
   return 1;
 }
 typedef struct header_value {
-  const uint8_t *p; /* NULL when absent */
+  const uint8_t *p; /* NULL when absent, or given twice */
   size_t n;
   int bad_utf8;
 } header_value;
 /* The header lines of a commit or tag object, up to the first empty line. The
  * reference's rule: "<prefix>... <ADDRESS> ..." with the address between the
  * first "<" and the first ">", which has to sit after the prefix and not end
- * the line. A tag is told by a line starting "tag " before the tagger. */
+ * the line. A tag is told by a line starting "tag " before the tagger.
+ * Stricter than the reference, so that the address compared is the one git
+ * shows: lines end at line feeds only, a second line of the same kind leaves
+ * none (git shows the last of them), and a commit, which starts with its tree,
+ * is not taken for a tag. */
 static void scan_headers(const uint8_t *m, size_t n, header_value *author,
                          header_value *committer, header_value *tagger,
                          int *is_tag) {
   size_t pos = 0;
+  int seen[3] = {0, 0, 0}, is_commit = n >= 5 && !memcmp(m, "tree ", 5);
   memset(author, 0, sizeof(*author));
   memset(committer, 0, sizeof(*committer));
   memset(tagger, 0, sizeof(*tagger));
@@ -367,12 +372,10 @@ static void scan_headers(const uint8_t *m, size_t n, header_value *author,
   while (pos < n) {
     size_t end = pos, next, len, s, e, k;
     const uint8_t *line = m + pos;
-    while (end < n && m[end] != '\n' && m[end] != '\r')
+    while (end < n && m[end] != '\n')
       ++end;
     len = end - pos;
-    next = end;
-    if (next < n)
-      next += m[next] == '\r' && next + 1 < n && m[next + 1] == '\n' ? 2 : 1;
+    next = end < n ? end + 1 : end;
     pos = next;
     if (len == 0)
       break;
@@ -384,14 +387,18 @@ static void scan_headers(const uint8_t *m, size_t n, header_value *author,
       } kinds[3] = {{"author ", author, 0},
                     {"committer ", committer, 0},
                     {"tagger ", tagger, 1}};
-      if (len >= 4 && !memcmp(line, "tag ", 4))
+      if (!is_commit && len >= 4 && !memcmp(line, "tag ", 4))
         *is_tag = 1;
       for (k = 0; k < 3; ++k) {
         size_t pl = strlen(kinds[k].prefix);
-        if (kinds[k].slot->p || len < pl || memcmp(line, kinds[k].prefix, pl))
+        if (len < pl || memcmp(line, kinds[k].prefix, pl))
           continue;
         if (kinds[k].needs_tag && !*is_tag)
           continue;
+        if (seen[k]++) {
+          memset(kinds[k].slot, 0, sizeof(*kinds[k].slot));
+          continue;
+        }
         for (s = 0; s < len && line[s] != '<'; ++s)
           ;
         for (e = 0; e < len && line[e] != '>'; ++e)

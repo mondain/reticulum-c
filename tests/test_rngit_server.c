@@ -359,6 +359,22 @@ static void creating(void) {
   /* a group administrator creates without a create entry of their own */
   make("dave.git", dave);
   CHECK(status() == GIT_RES_OK);
+  /* the names the server keeps beside a repository are not repositories */
+  {
+    const char *reserved[] = {"open.git.releases", "open.git.work", "open.git.allowed", "open.git.allowed.tmp"};
+    plain handlers[] = {handle_create, handle_fork, handle_mirror};
+    size_t i, k;
+    for (i = 0; i < 4; ++i)
+      for (k = 0; k < 3; ++k) {
+        mp_out o = {malloc(256), 256, 0, 0};
+        char repository[64];
+        snprintf(repository, sizeof(repository), "g/%s", reserved[i]);
+        mp_map(&o, 2); mp_uint(&o, 0); mp_cstr(&o, repository);
+        mp_cstr(&o, "source"); mp_cstr(&o, "https://127.0.0.1:1/x.git");
+        call(handlers[k], &o, bob);
+        CHECK(status() == GIT_RES_INVALID_REQ && !exists(reserved[i]));
+      }
+  }
 }
 static void perm_request(mp_out *o, const char *op, const char *step, const char *target,
                          const char *content) {
@@ -373,6 +389,29 @@ static void perm_request(mp_out *o, const char *op, const char *step, const char
     mp_cstr(o, "content");
     mp_cstr(o, content);
   }
+}
+/* A blocked identity has none of the group's rights either, its own entries included. */
+static void blocked_from_the_group(void) {
+  mp_out o;
+  memcpy(G.blocked[0], bob, 16);
+  memcpy(G.blocked[1], dave, 16);
+  G.blocked_count = 2;
+  make("byblocked.git", bob);
+  CHECK(status() == GIT_RES_NOT_FOUND && !exists("byblocked.git"));
+  make("byblocked.git", dave);
+  CHECK(status() == GIT_RES_NOT_FOUND && !exists("byblocked.git"));
+  o = (mp_out){malloc(256), 256, 0, 0};
+  mp_map(&o, 2); mp_uint(&o, 0); mp_cstr(&o, "g/byblocked.git");
+  mp_cstr(&o, "source"); mp_cstr(&o, "https://127.0.0.1:1/x.git");
+  call(handle_fork, &o, bob);
+  CHECK(status() == GIT_RES_NOT_FOUND);
+  perm_request(&o, "gperms", "get", "g", NULL);
+  call(handle_perms, &o, dave);
+  CHECK(status() == GIT_RES_NOT_FOUND);
+  G.blocked_count = 0;
+  perm_request(&o, "gperms", "get", "g", NULL);
+  call(handle_perms, &o, dave);
+  CHECK(status() == GIT_RES_OK);
 }
 static void permissions_management(void) {
   mp_out o;
@@ -749,6 +788,7 @@ int main(void) {
   hostile_refs();
   creating();
   permissions_management();
+  blocked_from_the_group();
   releases();
   work_documents();
   cleanup();

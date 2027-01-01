@@ -31,7 +31,7 @@ static size_t pgit_universal_newlines(char *s, size_t n) {
 }
 /* git with the command limit; stdout goes into a fresh buffer of up to cap
  * bytes (NULL out: discarded). Returns 1 when git exited 0. */
-static int pgit_run(const char *repo_path, char *const *argv, char **out, size_t cap, size_t *n_out) {
+static int pgit_run_as(const char *repo_path, char *const *argv, char **out, size_t cap, size_t *n_out, int text) {
   proc_result r;
   size_t n = 0;
   char *buf = NULL;
@@ -43,7 +43,7 @@ static int pgit_run(const char *repo_path, char *const *argv, char **out, size_t
   }
   rngit_run_timeout_ms = PG_GIT_TIMEOUT_MS;
   r = rngit_run(repo_path, argv, buf, buf ? cap + 1 : 0, &n);
-  if (buf && r.status == 0)
+  if (buf && r.status == 0 && text)
     n = pgit_universal_newlines(buf, n);
   if (n_out)
     *n_out = n;
@@ -52,6 +52,9 @@ static int pgit_run(const char *repo_path, char *const *argv, char **out, size_t
     *out = NULL;
   }
   return r.status == 0;
+}
+static int pgit_run(const char *repo_path, char *const *argv, char **out, size_t cap, size_t *n_out) {
+  return pgit_run_as(repo_path, argv, out, cap, n_out, 1);
 }
 static int pgit_ok(const char *repo_path, char *const *argv) { return pgit_run(repo_path, argv, NULL, 0, NULL); }
 static int pgit_text_ok(const char *s) { return s && !strchr(s, '\n') && s[0] != '-' && strlen(s) < 900; }
@@ -301,19 +304,29 @@ static char *pgit_blob_content(const char *repo_path, const char *ref, const cha
 /* ---- trees ---------------------------------------------------------------- */
 typedef struct tree_entry {
   char *name;
-  char type[8]; /* blob, tree, commit, link */
+  char type[8]; /* blob, tree, commit, link (its target: pgit_link_target) */
   char mode[8];
   long long size;
-  char *link_target;
   size_t order;
 } tree_entry;
 static void pgit_entries_free(tree_entry *e, size_t n) {
   size_t i;
-  for (i = 0; i < n; ++i) {
+  for (i = 0; i < n; ++i)
     free(e[i].name);
-    free(e[i].link_target);
-  }
   free(e);
+}
+/* where the link name in directory path points, malloc'd, or NULL. Each one is a run of git, so only for the
+ * entries shown. */
+static char *pgit_link_target(const char *repo_path, const char *ref, const char *path, const char *name) {
+  char tree_path[3100], spec[3500], *content, *target = NULL;
+  char *show[] = {"git", "show", spec, NULL};
+  pgit_strip_slashes(path ? path : "", tree_path, sizeof(tree_path));
+  snprintf(spec, sizeof(spec), "%s:%s%s%s", ref, tree_path, tree_path[0] ? "/" : "", name);
+  if (pgit_run(repo_path, show, &content, 1024, NULL)) {
+    target = md_dup(py_strip(content), strlen(py_strip(content)));
+    free(content);
+  }
+  return target;
 }
 /* get_tree_entries: returns 1 with *out (maybe empty), 0 on error */
 static int pgit_tree_entries(const char *repo_path, const char *ref, const char *path, tree_entry **out, size_t *count) {
@@ -364,19 +377,8 @@ static int pgit_tree_entries(const char *repo_path, const char *ref, const char 
     snprintf(te->mode, sizeof(te->mode), "%s", tok[0]);
     te->size = nt >= 4 ? strtoll(tok[3], NULL, 10) : 0;
     te->order = n;
-    if (!strcmp(te->mode, "120000")) {
-      char lspec[3500], *content;
-      char *show[] = {"git", "show", lspec, NULL};
+    if (!strcmp(te->mode, "120000"))
       snprintf(te->type, sizeof(te->type), "link");
-      if (tree_path[0])
-        snprintf(lspec, sizeof(lspec), "%s:%s/%s", ref, tree_path, te->name);
-      else
-        snprintf(lspec, sizeof(lspec), "%s:%s", ref, te->name);
-      if (pgit_run(repo_path, show, &content, 1024, NULL)) {
-        te->link_target = md_dup(py_strip(content), strlen(py_strip(content)));
-        free(content);
-      }
-    }
     ++n;
   }
   free(text);
@@ -774,20 +776,25 @@ static int pg_ssh_string(const uint8_t *d, size_t n, size_t *off, const uint8_t 
 }
 /* The author address of a signed commit: "author NAME <ADDRESS> ..." with the
  * address between the first "<" and ">", after the prefix, not ending the line
- * (commitsigs.extract_commit_author). Returns 1 with *out, 0 when absent. */
+ * (commitsigs.extract_commit_author). Returns 1 with *out, 0 when absent.
+ * Stricter than the reference, as in reticulum-c-git-cs: lines end at line
+ * feeds only and a second author line leaves none. */
 static int pg_commit_author(const char *m, size_t n, char *out, size_t cap) {
   size_t pos = 0;
+  int seen = 0, found = 0;
   while (pos < n) {
     size_t end = pos, s, e;
     const char *line = m + pos;
     size_t len;
-    while (end < n && m[end] != '\n' && m[end] != '\r')
+    while (end < n && m[end] != '\n')
       ++end;
     len = end - pos;
-    pos = end < n ? end + (m[end] == '\r' && end + 1 < n && m[end + 1] == '\n' ? 2 : 1) : end;
+    pos = end < n ? end + 1 : end;
     if (!len)
       break;
     if (len >= 7 && !memcmp(line, "author ", 7)) {
+      if (seen++)
+        return 0;
       for (s = 0; s < len && line[s] != '<'; ++s)
         ;
       for (e = 0; e < len && line[e] != '>'; ++e)
@@ -797,18 +804,19 @@ static int pg_commit_author(const char *m, size_t n, char *out, size_t cap) {
           return 0;
         memcpy(out, line + s + 1, e - s - 1);
         out[e - s - 1] = 0;
-        return 1;
+        found = 1;
       }
     }
   }
-  return 0;
+  return found;
 }
 static void pgit_commit_signature(const char *repo_path, const char *hash, sig_status *st) {
   char *argv[] = {"git", "cat-file", "-p", (char *)hash, NULL}, *text, *line, *next;
   sbuf sig, signed_c;
   int in_sig = 0, have_sig = 0;
   size_t n;
-  if (!pgit_run(repo_path, argv, &text, PG_OUT_MAX, &n)) {
+  /* the bytes as they are: changed line endings are a change to what was signed */
+  if (!pgit_run_as(repo_path, argv, &text, PG_OUT_MAX, &n, 0)) {
     sig_set(st, 0, 0, 0, "Could not read commit object");
     return;
   }
@@ -818,12 +826,23 @@ static void pgit_commit_signature(const char *repo_path, const char *hash, sig_s
   {
     int first_signed = 1, first_sig = 1;
     for (line = text; line; line = next) {
-      char *nl = strchr(line, '\n');
+      char *nl = memchr(line, '\n', n - (size_t)(line - text));
+      size_t len = nl ? (size_t)(nl - line) : n - (size_t)(line - text);
       if (nl) {
         *nl = 0;
         next = nl + 1;
       } else
         next = NULL;
+      if (!len) {
+        /* the headers end here: the rest is the message, whatever it looks like */
+        size_t at = (size_t)(line - text);
+        if (nl)
+          *nl = '\n';
+        if (!first_signed)
+          sb_addc(&signed_c, '\n');
+        sb_add(&signed_c, line, n - at);
+        break;
+      }
       if (starts_with(line, "gpgsig ") || starts_with(line, "gpgsig-sha256 ")) {
         in_sig = 1;
         have_sig = 1;
@@ -840,13 +859,13 @@ static void pgit_commit_signature(const char *repo_path, const char *hash, sig_s
           if (!first_signed)
             sb_addc(&signed_c, '\n');
           first_signed = 0;
-          sb_adds(&signed_c, line);
+          sb_add(&signed_c, line, len);
         }
       } else {
         if (!first_signed)
           sb_addc(&signed_c, '\n');
         first_signed = 0;
-        sb_adds(&signed_c, line);
+        sb_add(&signed_c, line, len);
       }
     }
   }

@@ -13,6 +13,9 @@
 #define MD_CODE_FG "`Fddd"
 #define MD_CODE_RESET "`f`b"
 #define MD_TABLE_MIN_COL 3
+#define MD_TABLE_MAX_COLS 64u
+#define MD_TABLE_MAX_CELLS 10000u
+#define MD_LONG_WORD 256u
 
 typedef struct md_conv {
   int max_width;
@@ -192,7 +195,7 @@ typedef struct md_ph {
 static void md_format_inline(const md_conv *c, const char *in, sbuf *out) {
   sbuf s1, s2, s3, s4;
   md_ph *links = NULL, *codes = NULL;
-  size_t nl = 0, nc = 0, i, n = strlen(in);
+  size_t nl = 0, nc = 0, i, n = strlen(in), close = 0, paren = 0;
   sb_init(&s1);
   sb_init(&s2);
   sb_init(&s3);
@@ -206,16 +209,23 @@ static void md_format_inline(const md_conv *c, const char *in, sbuf *out) {
     sb_adds(out, in);
     return;
   }
-  /* links: [text](url) */
+  /* links: [text](url). The next "]" and ")" are kept from one "[" to the next, so a line of brackets is
+   * read once. */
   for (i = 0; i < n;) {
     if (in[i] == '[') {
-      size_t j = i + 1;
-      while (j < n && in[j] != ']')
-        ++j;
+      size_t j;
+      if (close < i + 1)
+        close = i + 1;
+      while (close < n && in[close] != ']')
+        ++close;
+      j = close;
       if (j < n && j > i + 1 && j + 1 < n && in[j + 1] == '(') {
-        size_t k = j + 2;
-        while (k < n && in[k] != ')')
-          ++k;
+        size_t k;
+        if (paren < j + 2)
+          paren = j + 2;
+        while (paren < n && in[paren] != ')')
+          ++paren;
+        k = paren;
         if (k < n && k > j + 2) {
           links[nl].text = md_dup(in + i + 1, j - i - 1);
           links[nl].url = md_dup(in + j + 2, k - j - 2);
@@ -541,29 +551,66 @@ static char md_align_of(const char *cell_in) {
 }
 /* text[:cps] by code points */
 static size_t md_cp_prefix_bytes(const char *s, size_t cps) { return u8_prefix(s, cps); }
+/* bytes of the formatting tag at s, 0 when there is none: what md_visible_width leaves out */
+static size_t md_tag_len(const char *s) {
+  size_t h, at = 2, need = 3;
+  if (s[0] != '`' || !s[1])
+    return 0;
+  if (strchr("!*_=fb", s[1]))
+    return 2;
+  if (s[1] != 'F' && s[1] != 'B')
+    return 0;
+  if (s[2] == 'T') {
+    at = 3;
+    need = 6;
+  }
+  for (h = 0; h < need; ++h)
+    if (hexval(s[at + h]) < 0)
+      return 0;
+  return at + need;
+}
+/* bytes of the longest start of text less than limit wide, read once from the front; tags are kept whole. With
+ * near it stops at the first character that is too much. */
+static size_t md_fit_bytes(const char *text, int limit, int near) {
+  size_t i = 0, fit = 0;
+  int w = 0, cps = 0, bad = getenv("RNGIT_NO_WCWIDTH") != NULL, tick = 0;
+  while (text[i]) {
+    size_t l = md_tag_len(text + i);
+    if (l == 2)
+      tick = 0;
+    else if (!l && tick && strchr("!*_=fb", text[i])) {
+      /* a lone backtick and this, with only colours between them: md_visible_width takes the colours out
+       * first and then sees a tag */
+      --w;
+      --cps;
+      tick = 0;
+      l = 1;
+    } else if (!l) {
+      int cw = u8_cell_width(u8_decode(text + i, &l));
+      tick = text[i] == '`';
+      if (cw < 0)
+        bad = 1; /* counted by code points then, like md_display_width */
+      else
+        w += cw;
+      ++cps;
+    }
+    i += l;
+    if ((bad ? cps : w) < limit)
+      fit = i;
+    else if (near)
+      break;
+  }
+  return fit;
+}
 static char *md_truncate_cell(const char *text, int width) {
-  size_t cps, tp, bytes;
+  size_t bytes;
   sbuf o;
   int fg = 0, bg = 0;
   char active[8] = "";
   size_t i;
   if (md_visible_width(text) <= width)
     return md_dup(text, strlen(text));
-  cps = u8_count(text, strlen(text));
-  tp = cps;
-  while (tp > 0) {
-    char *t;
-    int w;
-    bytes = md_cp_prefix_bytes(text, tp);
-    t = md_dup(text, bytes);
-    w = t ? md_visible_width(t) : 0;
-    free(t);
-    if (w >= width)
-      --tp;
-    else
-      break;
-  }
-  bytes = md_cp_prefix_bytes(text, tp);
+  bytes = md_fit_bytes(text, width, 0);
   sb_init(&o);
   o.limit = 1u << 20;
   sb_add(&o, text, bytes);
@@ -815,13 +862,25 @@ static void md_wrap_text(const char *text, int width, strlist *lines) {
     ww = md_visible_width(word);
     if (ww > width) {
       const char *rem = word;
+      size_t left = strlen(word);
       if (cur.n) {
         sl_push(lines, sb_str(&cur));
         sb_clear(&cur);
         cur_w = 0;
       }
       while (*rem) {
-        size_t cps = u8_count(rem, strlen(rem)), lo = 1, hi = cps, fit = 0;
+        size_t lo = 1, hi, fit = 0;
+        if (left > MD_LONG_WORD) {
+          /* the search below reads the whole rest for every line */
+          size_t b = md_fit_bytes(rem, width + 1, 1);
+          if (!b)
+            b = md_cp_prefix_bytes(rem, 1);
+          sl_push_n(lines, rem, b);
+          rem += b;
+          left -= b;
+          continue;
+        }
+        hi = u8_count(rem, left);
         while (lo <= hi) {
           size_t mid = (lo + hi) / 2, b = md_cp_prefix_bytes(rem, mid);
           char *t = md_dup(rem, b);
@@ -839,6 +898,7 @@ static void md_wrap_text(const char *text, int width, strlist *lines) {
           size_t b = md_cp_prefix_bytes(rem, fit);
           sl_push_n(lines, rem, b);
           rem += b;
+          left -= b;
         }
       }
     } else {
@@ -905,11 +965,21 @@ static void md_flush_quote(const md_conv *c, strlist *quote, strlist *result) {
   sb_free(&fmt);
   sl_clear(quote);
 }
+/* Every row is filled up to the header's columns, so a wide header with many short rows makes far more cells
+ * than it has text. Past these limits the rows are shown as the lines they are (the reference has none). */
+static int md_table_fits(const char *header, size_t rows) {
+  strlist cells = {0};
+  size_t n;
+  md_parse_row(header, &cells);
+  n = cells.n;
+  sl_free(&cells);
+  return n <= MD_TABLE_MAX_COLS && n * (rows - 1) <= MD_TABLE_MAX_CELLS;
+}
 static void md_flush_table(const md_conv *c, strlist *table, strlist *result) {
   size_t i;
   if (!table->n)
     return;
-  if (table->n >= 2 && md_is_table_sep(table->v[1]))
+  if (table->n >= 2 && md_is_table_sep(table->v[1]) && md_table_fits(table->v[0], table->n))
     md_format_table(c, table->v, table->n, result);
   else
     for (i = 0; i < table->n; ++i) {
@@ -979,6 +1049,15 @@ static void md_format_block(const md_conv *c, const char *text, sbuf *out) {
   size_t i;
   if (!copy)
     return;
+  /* md_format_inline marks the places of links and code with this byte: one in the text could call for the
+   * same long link again and again */
+  {
+    char *r, *w;
+    for (r = w = copy; *r; ++r)
+      if (*r != '\x01')
+        *w++ = *r;
+    *w = 0;
+  }
   for (line = copy; line; line = next) {
     const char *hint;
     char *nl = strchr(line, '\n');

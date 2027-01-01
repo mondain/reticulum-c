@@ -995,8 +995,13 @@ replaced atomically, an executable file can only be changed node-side, and the
 permissions are reloaded from the file plus the config's `[access]` line. The
 reference's quirks are kept on purpose: setting a repository's permissions needs
 administration of the group as well as of the repository, and an administrator
-whose own read is set to `none` is locked out of editing. A name that starts
-with a dot is refused (the reference only refuses names that exist already).
+whose own read is set to `none` is locked out of editing. A new repository's name
+(create, fork and mirror) may not start with a dot nor end in `.releases`, `.work`
+or `.allowed`, which the node uses for what it keeps beside a repository (the
+reference only refuses names that exist already). An identity in
+`blocked_identities` has no rights in a group either: the reference still lets it
+create, fork and mirror repositories and edit the group's permissions when the
+group's lists allow it.
 
 `reticulum-c-git-admin --connect HOST:PORT create URL`, `gperms URL get|set
 FILE|-` and `rperms URL get|set FILE|-` take the place of `rngit create` and
@@ -1058,14 +1063,25 @@ from `-m`, `-F` or standard input. Release manifests are RSG envelopes
 signed envelope per artifact) written and verified like the reference's; a local
 `.rsm` file can be verified offline.
 
+`release ... fetch` writes into the current directory, under names the publisher
+chose. Stricter than the reference: hidden names and names with control characters
+are refused, a file that exists and differs is kept unless `--force` is given, and
+downloads go through a new temporary file, never through a link. Anyone can sign a
+release, so without `--signer HASH` the tool prints who signed it with a note to
+check; give `--signer` whenever the publisher is known.
+
 `reticulum-c-git-cs` is the counterpart of `rngcs`: a git `gpg.ssh.program`
 that signs and verifies commits and tags with a Reticulum identity (SSHSIG
 carrying an RSG envelope). Use it with `gpg.format=ssh`,
 `gpg.ssh.program=reticulum-c-git-cs` and `user.signingkey=<identity file>`; the
 author or tagger email must be the 32 character identity hash, and the allowed
-signers file is not consulted. Its signatures are byte-identical to the
-reference tool's for the same identity and payload, and each tool verifies the
-other's.
+signers file is not consulted: a good signature says that the commit comes from the
+identity shown as its author, not that this identity is trusted. Its signatures are
+byte-identical to the reference tool's for the same identity and payload, and each
+tool verifies the other's. Stricter than the reference, so that the address compared
+is the author git shows: header lines end at line feeds only, a commit with two
+author lines is refused, and a commit with the headers of a tag is still judged by
+its author.
 
 Evidence: handler tests for releases and work documents (permissions, signatures,
 traversal attempts, state changes) that fail when the guards are removed;
@@ -1103,7 +1119,7 @@ GraphicsMagick are told that format, as in the RNS 1.6.1 security fix of
 19 November 2026; anything else is served unconverted. Versions v0.2.0-rc2 to
 v0.6.0 do not check the content: set `media_conversion = no` there. Markdown in READMEs, release
 notes and work documents is converted to micron, and commit signatures made
-with `reticulum-c-git-cs` are shown as the reference shows them.
+with `reticulum-c-git-cs` are checked and shown.
 
 Differences from the reference: syntax highlighting is a compact built-in
 tokeniser (C and C++, Python, JavaScript and TypeScript, shell, JSON, YAML,
@@ -1115,7 +1131,15 @@ Display width uses a built-in wide and combining character table
 Files and blobs larger than `max_bundle` are not served, where the reference
 streams any size; diffs are capped at 512 KiB, a commit's file list at 400
 files, trees at 20000 entries and a page at 3 MiB; refs with a leading dash or
-newline and paths with `.` or `..` components are refused. A release without
+newline and paths with `.` or `..` components are refused. Commit signatures are
+checked over the commit's exact bytes, with the author rules of
+`reticulum-c-git-cs`, and only a `gpgsig` header counts as one: the reference
+also takes out such lines from the message, so text added that way still shows as
+valid. A backslash in text from a repository is escaped like a backtick, and so
+are the names of links, submodules, branches and tags, so none of them can form a
+link or formatting. Markdown tables of more than 64 columns or 10000 cells are
+shown as the lines they are, and the converter takes time in proportion to its
+input (the reference needs minutes for some small documents). A release without
 notes is shown without a preview (the reference raises and sends nothing), and
 a bad work-document download is left unanswered like the reference's. Quirks
 kept on purpose: the thanks counter shows 0 on the call that creates its file,

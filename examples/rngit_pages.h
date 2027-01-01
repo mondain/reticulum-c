@@ -190,9 +190,11 @@ static void m_italic(sbuf *o, const char *text) {
   sb_adds(o, text);
   sb_adds(o, "`*");
 }
+/* text that shows as it is: the reference leaves backslashes alone, so one before a backtick brings the
+ * backtick's meaning back */
 static void m_escape(sbuf *o, const char *s) {
   for (; *s; ++s) {
-    if (*s == '`')
+    if (*s == '`' || *s == '\\')
       sb_addc(o, '\\');
     sb_addc(o, *s);
   }
@@ -1206,10 +1208,16 @@ static void pg_tree_page(pgreq *rq, sbuf *page) {
         pg_link(&content, 'r', lbl, NULL, "/page/tree.mu", "g", c.gname, "r", c.rname, "ref", c.ref, "path", sub, NULL);
         sb_addc(&content, '\n');
       } else if (!strcmp(e->type, "commit")) {
-        sb_addf(&content, "%s\xe2\xa7\x89`f %s `F666(submodule)`f\n", CLR_FOLDER, e->name);
+        sb_addf(&content, "%s\xe2\xa7\x89`f ", CLR_FOLDER);
+        m_escape(&content, e->name);
+        sb_adds(&content, " `F666(submodule)`f\n");
       } else if (!strcmp(e->type, "link")) {
-        sb_addf(&content, "%s\xe2\x86\xb3`f %s `F666\xe2\x86\x92 ", CLR_FILE, e->name);
-        m_escape(&content, e->link_target ? e->link_target : "unknown");
+        char *target = pgit_link_target(c.r->path, resolved, path, e->name);
+        sb_addf(&content, "%s\xe2\x86\xb3`f ", CLR_FILE);
+        m_escape(&content, e->name);
+        sb_adds(&content, " `F666\xe2\x86\x92 ");
+        m_escape(&content, target ? target : "unknown");
+        free(target);
         sb_adds(&content, "`f\n");
       } else {
         pg_prettysize(size_s, sizeof(size_s), (double)e->size);

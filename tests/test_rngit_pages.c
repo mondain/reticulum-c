@@ -4,6 +4,7 @@
  * the reference node is tests/git_pages.sh. */
 #define main git_node_main
 #include "../examples/reticulum_git.c"
+#include <openssl/evp.h>
 #undef main
 #define CHECK(x)                                                               \
   do {                                                                         \
@@ -1371,6 +1372,258 @@ static void announce_data(void) {
   /* the nomadnet node is announced with the node name as its app data */
   CHECK(strlen(G.node_name) > 0);
 }
+/* ---- hostile content ------------------------------------------------------------- */
+static char *repeat(const char *before, const char *unit, size_t n, const char *after) {
+  size_t u = strlen(unit), b = strlen(before), i;
+  char *s = malloc(b + u * n + strlen(after) + 1);
+  CHECK(s);
+  memcpy(s, before, b);
+  for (i = 0; i < n; ++i)
+    memcpy(s + b + i * u, unit, u);
+  strcpy(s + b + u * n, after);
+  return s;
+}
+/* converts doc, which has to take about linear time: the quadratic versions needed many times this */
+static char *md_quick(char *doc) {
+  clock_t start = clock();
+  char *t = mdc(doc, NULL);
+  double spent = (double)(clock() - start) / CLOCKS_PER_SEC;
+  if (spent > 4.0) {
+    fprintf(stderr, "%.40s...: %zu bytes took %.1f s\n", doc, strlen(doc), spent);
+    exit(1);
+  }
+  free(doc);
+  return t;
+}
+static void markdown_limits(void) {
+  char *t, *row, *doc;
+  /* a wide header with many short rows is not padded out to a full table */
+  row = repeat("|", "a|", 4096, "\n|-|\n");
+  doc = repeat(row, "|x|\n", 2048, "");
+  free(row);
+  t = md_quick(doc);
+  CHECK(strlen(t) < 100000);
+  LACKS(t, "\xe2\x94\x8c");
+  free(t);
+  /* the limits themselves: 64 columns, and 10000 cells in a table */
+  row = repeat("|", "a|", 64, "\n|-|\n");
+  t = md_quick(repeat(row, "|x|\n", 3, ""));
+  HAS(t, "\xe2\x94\x8c");
+  free(t);
+  free(row);
+  row = repeat("|", "a|", 65, "\n|-|\n");
+  t = md_quick(repeat(row, "|x|\n", 3, ""));
+  LACKS(t, "\xe2\x94\x8c");
+  free(t);
+  free(row);
+  t = md_quick(repeat("|a|b|\n|-|-|\n", "|x|y|\n", 4999, ""));
+  HAS(t, "\xe2\x94\x8c");
+  free(t);
+  t = md_quick(repeat("|a|b|\n|-|-|\n", "|x|y|\n", 5000, ""));
+  LACKS(t, "\xe2\x94\x8c");
+  HAS(t, "|x|y|");
+  free(t);
+  /* one long cell, one long word in a quote, brackets that open no link */
+  t = md_quick(repeat("|h|\n|-|\n|", "a", 256 * 1024, "|\n"));
+  HAS(t, "aaa\xe2\x80\xa6 \xe2\x94\x82");
+  free(t);
+  free(md_quick(repeat("> ", "a", 256 * 1024, "\n")));
+  free(md_quick(repeat("", "[", 256 * 1024, "\n")));
+  free(md_quick(repeat("", "[", 256 * 1024, "]\n")));
+  free(md_quick(repeat("", "[a](", 192 * 1024, "\n")));
+  /* a cut cell closes what it left open and keeps the width */
+  t = md_quick(repeat("|h|\n|-|\n| **", "b", 200, "** |\n"));
+  HAS(t, "b`!\xe2\x80\xa6 \xe2\x94\x82");
+  free(t);
+  /* a stray backtick in front of a colour and a mark counts as a tag, as md_visible_width has it */
+  row = repeat("``" MD_CODE_BG_INLINE MD_CODE_FG "!word" MD_CODE_RESET " ", "b", 89, "\xe2\x80\xa6 \xe2\x94\x82");
+  t = md_quick(repeat("|h|\n|-|\n|```!word` ", "b", 130, "|\n"));
+  HAS(t, row);
+  free(t);
+  free(row);
+  /* the converter's own placeholders cannot be written in the text to repeat a link */
+  doc = repeat("[x](", "u", 1000, ")");
+  t = md_quick(repeat(doc, "\x01LINK0\x01", 1000, "\n"));
+  free(doc);
+  CHECK(strlen(t) < 20000);
+  free(t);
+}
+static void escaping(void) {
+  sbuf o;
+  char *t, hash[64];
+  sb_init(&o);
+  m_escape(&o, "a\\`[click`:/page/evil]");
+  EQ(sb_str(&o), "a\\\\\\`[click\\`:/page/evil]");
+  sb_free(&o);
+  /* file, submodule and branch names are text too */
+  sh("cd %s/seed && git checkout -q -b 'od`!d' && ln -s 'to`[x`:/y]' 'li`[x`:y]' && git add . && "
+     "git update-index --add --cacheinfo 160000,$(git rev-parse HEAD),'su`[x`:y]' && "
+     "git -c user.name=t -c user.email=t@t commit -q -m names && git tag 'ta`!g' && "
+     "git push -q %s/g/open.git 'od`!d' 'ta`!g' && git checkout -q main",
+     root, root);
+  rev("open.git", "'od`!d'", hash, sizeof(hash));
+  t = P(pg_h_tree, carol, "var_g", "g", "var_r", "open.git", "var_ref", hash);
+  HAS(t, "`f li\\`[x\\`:y] ");
+  HAS(t, " to\\`[x\\`:/y]");
+  HAS(t, "`f su\\`[x\\`:y] ");
+  free(t);
+  t = P(pg_h_refs, carol, "var_g", "g", "var_r", "open.git");
+  HAS(t, "od\\`!d");
+  HAS(t, "ta\\`!g");
+  free(t);
+  sh("cd %s/seed && git push -q %s/g/open.git :'od`!d' :'ta`!g'", root, root);
+}
+/* A directory of links resolves only the ones on the page shown. */
+static void links_on_a_page(void) {
+  group *g = &G.groups[0];
+  repo *r = &g->repos[g->repo_count++];
+  char *t, path[4400], *old = getenv("PATH"), line[64];
+  size_t calls = 0;
+  FILE *f;
+  memset(r, 0, sizeof(*r));
+  snprintf(r->name, sizeof(r->name), "links.git");
+  snprintf(r->path, sizeof(r->path), "%.90s/g/links.git", root);
+  sh("git init -q --bare -b main %s && cd %s && b=$(printf target | git hash-object -w --stdin) && "
+     "c=$(seq -f \"120000 blob $b\tl%%04g\" 1 1005 | git mktree | xargs git -c user.name=t -c user.email=t@t commit-tree -m links) && "
+     "git update-ref refs/heads/main $c",
+     r->path, r->path);
+  sh("mkdir %s/bin && printf '#!/bin/sh\\necho \"$1\" >> %s/calls\\nexec %%s \"$@\"\\n' \"$(command -v git)\" > %s/bin/git && "
+     "chmod +x %s/bin/git", root, root, root, root);
+  CHECK(old && strlen(old) < 4000);
+  old = md_dup(old, strlen(old));
+  snprintf(path, sizeof(path), "%s/bin:%s", root, old);
+  setenv("PATH", path, 1);
+  t = P(pg_h_tree, carol, "var_g", "g", "var_r", "links.git", "var_page", "1");
+  setenv("PATH", old, 1);
+  free(old);
+  HAS(t, "Showing 1001-1005 of 1005 entries");
+  HAS(t, "l1005 `F666\xe2\x86\x92 target`f");
+  free(t);
+  snprintf(path, sizeof(path), "%s/calls", root);
+  f = fopen(path, "r");
+  CHECK(f);
+  while (fgets(line, sizeof(line), f))
+    ++calls;
+  fclose(f);
+  if (calls < 5 || calls > 20) {
+    fprintf(stderr, "a page with 5 links ran git %zu times\n", calls);
+    exit(1);
+  }
+  --g->repo_count;
+}
+
+/* ---- commit signatures ------------------------------------------------------------- */
+/* the gpgsig header reticulum-c-git-cs makes for payload */
+static void sign_header(const rnc_identity *id, const char *payload, sbuf *out) {
+  uint8_t env[512], sig[64], blob[1024], digest[32], b64[1400];
+  mp_out e = {env, sizeof(env), 0, 0}, b = {blob, sizeof(blob), 0, 0};
+  const char *fields[] = {"key", "git", "", "sha256"};
+  int i, n;
+  CHECK(rnc_hash((const uint8_t *)payload, strlen(payload), digest) == RNC_OK);
+  mp_map(&e, 3);
+  mp_cstr(&e, "hashtype"); mp_cstr(&e, "sha256");
+  mp_cstr(&e, "hash"); mp_bin(&e, digest, 32);
+  mp_cstr(&e, "meta"); mp_map(&e, 2);
+  mp_cstr(&e, "signer"); mp_bin(&e, id->hash, 16);
+  mp_cstr(&e, "pubkey"); mp_bin(&e, id->public_key, 64);
+  CHECK(!e.failed && rnc_identity_sign(id, env, e.n, sig) == RNC_OK);
+  mp_put(&b, "SSHSIG\0\0\0\1", 10);
+  for (i = 0; i < 4; ++i) {
+    uint8_t l[4] = {0, 0, 0, (uint8_t)strlen(fields[i])};
+    mp_put(&b, l, 4);
+    mp_put(&b, fields[i], l[3]);
+  }
+  {
+    uint8_t l[4] = {0, 0, (uint8_t)((e.n + 64) >> 8), (uint8_t)(e.n + 64)};
+    mp_put(&b, l, 4);
+    mp_put(&b, sig, 64);
+    mp_put(&b, env, e.n);
+  }
+  CHECK(!b.failed);
+  n = EVP_EncodeBlock(b64, blob, (int)b.n);
+  sb_adds(out, "gpgsig -----BEGIN SSH SIGNATURE-----\n");
+  for (i = 0; i < n; i += 70)
+    sb_addf(out, " %.70s\n", (char *)b64 + i);
+  sb_adds(out, " -----END SSH SIGNATURE-----\n");
+}
+/* stores head + the signature over signed_head + signed_message + message and checks it */
+static sig_status signature_of(const rnc_identity *id, const char *signed_text, const char *head, const char *message,
+                               size_t message_n) {
+  sbuf sig;
+  char path[200], hash[64];
+  sig_status st;
+  FILE *f;
+  sb_init(&sig);
+  sign_header(id, signed_text, &sig);
+  snprintf(path, sizeof(path), "%s/object", root);
+  f = fopen(path, "wb");
+  CHECK(f);
+  fputs(head, f);
+  fputs(sb_str(&sig), f);
+  fwrite(message, 1, message_n, f);
+  CHECK(!fclose(f));
+  sb_free(&sig);
+  sh("git -C %s/g/open.git hash-object --literally -t commit -w %s/object > %s/hash", root, root, root);
+  snprintf(path, sizeof(path), "%s/hash", root);
+  f = fopen(path, "r");
+  CHECK(f && fgets(hash, sizeof(hash), f));
+  fclose(f);
+  hash[strcspn(hash, "\n")] = 0;
+  memset(&st, 0, sizeof(st));
+  snprintf(path, sizeof(path), "%s/g/open.git", root);
+  pgit_commit_signature(path, hash, &st);
+  return st;
+}
+static void commit_signatures(void) {
+  rnc_identity id;
+  char me[33], head[600], text[900], tree[] = "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n";
+  const char *victim = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", *message = "\nmessage\n";
+  sig_status st;
+  CHECK(rnc_identity_generate(&id, rngit_random, NULL) == RNC_OK);
+  hex_string(id.hash, me);
+#define SIGNED(h, m) (snprintf(text, sizeof(text), "%s%s", h, m), text)
+  snprintf(head, sizeof(head), "%sauthor t <%s> 1700000000 +0000\ncommitter t <%s> 1700000000 +0000\n", tree, me, me);
+  st = signature_of(&id, SIGNED(head, message), head, message, strlen(message));
+  CHECK(st.is_signed && st.valid && st.author_match);
+  /* a carriage return in the message is part of what was signed */
+  st = signature_of(&id, SIGNED(head, "\na\r\nb\n"), head, "\na\r\nb\n", 6);
+  CHECK(st.is_signed && st.valid && st.author_match);
+  st = signature_of(&id, SIGNED(head, "\na\nb\n"), head, "\na\r\nb\n", 6);
+  CHECK(st.is_signed && !st.valid);
+  /* text added to a signed message: as a signature header, and behind a zero byte */
+  st = signature_of(&id, SIGNED(head, message), head, "\nmessage\ngpgsig x\n more\n", 24);
+  CHECK(st.is_signed && !st.valid && !st.author_match);
+  st = signature_of(&id, SIGNED(head, message), head, "\nmessage\n\0more", 14);
+  CHECK(st.is_signed && !st.valid && !st.author_match);
+  /* signature text in the message of an unsigned commit signs nothing */
+  {
+    char cmd_hash[64];
+    sh("cd %s/seed && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m \"$(printf 'x\\n\\ngpgsig y\\n z')\" && "
+       "git push -q %s/g/open.git HEAD:refs/heads/unsigned && git reset -q --hard HEAD~1", root, root);
+    rev("open.git", "unsigned", cmd_hash, sizeof(cmd_hash));
+    snprintf(text, sizeof(text), "%s/g/open.git", root);
+    memset(&st, 0, sizeof(st));
+    pgit_commit_signature(text, cmd_hash, &st);
+    CHECK(!st.is_signed && !st.valid);
+    sh("git -C %s/g/open.git update-ref -d refs/heads/unsigned", root);
+  }
+  /* the author git shows is the one compared: no second one, none behind a carriage return */
+  snprintf(head, sizeof(head), "%sauthor t <%s> 1 +0000\nauthor v <%s> 1 +0000\ncommitter v <%s> 1 +0000\n", tree, me, victim, victim);
+  st = signature_of(&id, SIGNED(head, message), head, message, strlen(message));
+  CHECK(st.is_signed && !st.author_match);
+  snprintf(head, sizeof(head), "%sx\rauthor t <%s> 1 +0000\nauthor v <%s> 1 +0000\ncommitter v <%s> 1 +0000\n", tree, me, victim, victim);
+  st = signature_of(&id, SIGNED(head, message), head, message, strlen(message));
+  CHECK(st.is_signed && !st.author_match);
+  /* each rule by itself: two authors in the other order, and only one behind a carriage return */
+  snprintf(head, sizeof(head), "%sauthor v <%s> 1 +0000\nauthor t <%s> 1 +0000\ncommitter v <%s> 1 +0000\n", tree, victim, me, victim);
+  st = signature_of(&id, SIGNED(head, message), head, message, strlen(message));
+  CHECK(st.is_signed && !st.author_match);
+  snprintf(head, sizeof(head), "%sx\rauthor t <%s> 1 +0000\ncommitter v <%s> 1 +0000\n", tree, me, victim);
+  st = signature_of(&id, SIGNED(head, message), head, message, strlen(message));
+  CHECK(st.is_signed && !st.author_match);
+#undef SIGNED
+  rnc_identity_clear(&id);
+}
 int main(void) {
   setup();
   highlighter();
@@ -1393,6 +1646,10 @@ int main(void) {
   templates();
   handlers_survive_garbage();
   announce_data();
+  markdown_limits();
+  escaping();
+  links_on_a_page();
+  commit_signatures();
   cleanup();
   puts("ok");
   return 0;
