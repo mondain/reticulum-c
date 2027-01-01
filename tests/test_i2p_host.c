@@ -672,6 +672,90 @@ static void keepalive(void) {
   puts("i2p keepalive test passed");
 }
 
+/* Packets a side has been sent on the streams of an interface. */
+static uint64_t children_received(side *s, uint32_t parent) {
+  rnc_host_status st;
+  uint64_t n = 0;
+  size_t i;
+  for (i = 0; i < RNC_HOST_SLOTS; ++i)
+    if (rnc_host_status_at(s->host, i, &st) == RNC_OK && st.parent_id == parent)
+      n += st.rx_packets;
+  return n;
+}
+/* An I2P stream that takes nothing more (here the router has stopped) holds up the node for a moment at most. */
+static void stuck(void) {
+  side a, b;
+  side *all[2] = {&a, &b};
+  rnc_host_config c;
+  rnc_host_status st;
+  uint16_t port;
+  pid_t router = start_router(0, &port);
+  char ak[300], bk[300], name[80];
+  const char *list[1];
+  uint64_t now = 100;
+  online_ctx ca = {&a, 1, 1}, cb = {&b, 2, 1};
+  uint64_t before;
+  unsigned i, accepted = 0, refused = 0, blocked = 0;
+  size_t k;
+  key_path_for("sa", ak, sizeof(ak));
+  key_path_for("sb", bk, sizeof(bk));
+  side_new(&a, 1);
+  side_new(&b, 2);
+  i2p_config(&c, port, ak, NULL, 0, 1);
+  CHECK(rnc_host_add(a.host, 1, &c) == RNC_OK);
+  until(all, 2, &now, 500, is_online, &ca);
+  CHECK(rnc_host_get_status(a.host, 1, &st) == RNC_OK);
+  snprintf(name, sizeof(name), "%s.b32.i2p", st.i2p_b32);
+  list[0] = name;
+  i2p_config(&c, port, bk, list, 1, 0);
+  CHECK(rnc_host_add(b.host, 2, &c) == RNC_OK);
+  until(all, 2, &now, 1000, is_child_online, &cb);
+  until(all, 2, &now, 1000, is_child_online, &ca);
+  /* while the router works, data goes out as fast as it comes, not at the rate guessed for I2P (73 of these a second) */
+  before = children_received(&b, 2);
+  for (i = 0; i < 1000; ++i) {
+    rnc_packet p = {0};
+    p.flags = (uint8_t)(RNC_GROUP << 2);
+    p.data_size = 400;
+    memcpy(p.data, &i, sizeof(i));
+    accepted += rnc_node_send(a.node, &p, 1700000000, now) == RNC_OK;
+    now -= 8;
+    run(all, 2, &now, 1); /* 2 ms */
+  }
+  CHECK(accepted == 1000);
+  run(all, 2, &now, 100);
+  CHECK(children_received(&b, 2) - before >= 1000);
+  accepted = 0;
+  CHECK(!kill(router, SIGSTOP));
+  for (i = 0; i < 60000 && blocked < 2000; ++i) { /* one packet a millisecond */
+    rnc_packet p = {0};
+    rnc_host_event event;
+    rnc_result r;
+    p.flags = (uint8_t)(RNC_GROUP << 2);
+    p.data_size = 400;
+    memcpy(p.data, &i, sizeof(i));
+    r = rnc_node_send(a.node, &p, 1700000000, now);
+    CHECK(r == RNC_OK || r == RNC_AGAIN);
+    for (k = 0; k < RNC_HOST_SLOTS; ++k)
+      if (rnc_host_status_at(a.host, k, &st) == RNC_OK && st.parent_id == 1 && st.queued_frames == RNC_HOST_QUEUE_FRAMES) {
+        ++blocked; /* since the queue first filled up */
+        break;
+      }
+    if (blocked)
+      r == RNC_OK ? ++accepted : ++refused;
+    CHECK(rnc_host_step(a.host, 0, 1700000000, ++now) == RNC_OK);
+    while (rnc_host_poll(a.host, &event) == RNC_OK) {
+    }
+  }
+  CHECK(blocked == 2000);
+  CHECK(accepted > 1500 && refused < 500);
+  CHECK(child_online(&a, 1)); /* a tunnel may take a while: the stream itself is kept */
+  CHECK(!kill(router, SIGCONT));
+  side_free(&b);
+  side_free(&a);
+  stop_router(router);
+  puts("i2p stuck stream test passed");
+}
 int main(int argc, char **argv) {
   char tmpl[] = "/tmp/rnc_i2p_XXXXXX";
   if (argc < 3)
@@ -698,6 +782,8 @@ int main(int argc, char **argv) {
     tunnel_state();
   else if (!strcmp(argv[2], "sam_env"))
     sam_env();
+  else if (!strcmp(argv[2], "stuck"))
+    stuck();
   else if (!strcmp(argv[2], "keepalive"))
     keepalive();
   else
