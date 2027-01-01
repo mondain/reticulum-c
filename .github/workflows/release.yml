@@ -182,20 +182,27 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cat > notes.md <<'NOTES'
-          ## New in v0.10.0
+          ## New in v0.10.1
 
-          Follows RNS 1.6.2. **`reticulum-c-node` now accepts less by default: read the upgrade notes before updating a running node.**
+          **Security and reliability fixes. Update every node that other people can reach, and boards in LoRa gateway mode.** In v0.10.0 and older, any peer that could reach a node could stop it or lock others out.
 
-          - **`reticulum-c-node` requires network stamps by default**, as RNS 1.6.2 does. It also stamps every link request it sends.
-          - **Interface discovery works with RNS 1.6.2**, which changed the stamp on those announces. The new form is sent; both are read.
-          - **Auto-connect** (`autoconnect_discovered_interfaces`) connects only to transport nodes, and asks for RNS 1.6.1 or later. `autoconnect_unverified_implementations` lifts only the version rule.
-          - **RNodes are turned off when the node stops.** The radio used to stay on, and RNS then could not configure it.
-          - **`reticulum-c-flash --stamp` works on boards with a USB-UART bridge** (Heltec V3 and similar). It failed to reset them.
-          - **`reticulum-c-ctl id --announce` and the example programs stamp their announces.** The first run takes seconds.
-          - A second announce of a destination within the same second goes out 2.5 seconds later; receivers took it for a replay.
-          - Boards say in their log when they have no stamp.
+          - **An announce from any peer can no longer stop a transport node.** `reticulum-c-node` exited; a gateway board stopped passing on announces until it was restarted.
+          - **A node with full tables keeps working.** It stopped reading from a connection whose packets found no place. Now the neighbour that uses the most places gives one up.
+          - **Idle connections no longer keep others out.** When every place is taken, a connection that has sent nothing is closed for the newcomer, and programs on the same machine always get in.
+          - **Silent links no longer lock up the git server, `rncp`, `rnx` and `rnsh` listeners.** A link that was never used makes way for a new one.
+          - **A program or peer that stops reading no longer holds up the whole node.** Its packets are dropped after about 3 seconds and it is disconnected after about 12, as in RNS. I2P connections are not covered yet.
+          - `reticulum-c-cp` on a filesystem without hard links no longer risks overwriting a file that appears at the same moment. The node's admin socket is private from the moment it is created.
+
+          ## Upgrading from v0.10.0
+
+          - Nothing to configure. Settings, identities, saved paths and board stamps stay valid, and the shared library's ABI number is still 4.
+          - **Reflash boards in LoRa gateway mode.** Use the separate-parts command in `flash.txt` or the browser installer to keep their settings. Other boards do not pass on announces, so for them it is less urgent.
+          - **With many clients, an idle one can now be disconnected when a limit is reached**; before, the newcomer was refused. `COMPATIBILITY.md` lists the rules under "Full tables".
+          - **For library users:** `rnc_node_input` now returns `RNC_AGAIN` only when its events must be polled first. A packet that finds no place in a table is dropped with `RNC_OK`.
 
           ## Upgrading from v0.9.2
+
+          v0.10.0 follows RNS 1.6.2, and **`reticulum-c-node` accepts less by default since then: read this before updating a running node.** Its own release notes list what else is new.
 
           - **These can no longer be reached through `reticulum-c-node`:** RNS before 1.6, boards without a stamp, tools run with `--stamp-value 0`, and your own programs that do not stamp. The log names the first announce and path request dropped on each connection. To accept them as before:
 
