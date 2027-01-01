@@ -5,6 +5,7 @@
 #include "loragw_reg.h"
 
 fake_lgw_state fake;
+void (*fake_event)(const char *what);
 
 void fake_reset(void) {
   memset(&fake, 0, sizeof(fake));
@@ -43,6 +44,8 @@ int lgw_txgain_setconf(struct lgw_tx_gain_lut_s *c) {
   return LGW_HAL_SUCCESS;
 }
 int lgw_start(void) {
+  if (fake_event)
+    fake_event("start");
   fake.starts++;
   if (fake.start_fails > 0) {
     fake.start_fails--;
@@ -61,6 +64,8 @@ int lgw_receive(uint8_t max, struct lgw_pkt_rx_s *p) {
   return n;
 }
 int lgw_send(struct lgw_pkt_tx_s t) {
+  if (fake_event)
+    fake_event("send");
   if (fake.sends < 8)
     fake.tx[fake.sends] = t;
   fake.sends++;
@@ -81,6 +86,8 @@ int lgw_get_trigcnt(uint32_t *us) {
   return LGW_HAL_SUCCESS;
 }
 int lgw_reg_r(uint16_t id, int32_t *value) {
+  if (fake_event)
+    fake_event("reg");
   *value = id == LGW_VERSION ? fake.version : 0;
   return 0; /* LGW_REG_SUCCESS */
 }

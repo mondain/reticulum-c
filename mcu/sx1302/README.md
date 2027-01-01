@@ -14,6 +14,9 @@ reference `rnsd`. It reuses the portable radio core unchanged (`mcu/radio`: air 
 split packets, CSMA, airtime budget, the RNode device protocol). Only the chip driver is new:
 `rnc_sx1302.c`, an `rnc_modem` on Semtech's libloragw.
 
+The program itself, `mcu/concentrator/rnode_concentrator.c`, is shared with the SX1301 version (`mcu/sx1301`);
+`conc_sx1302.c` holds this chip's options.
+
 ```text
 reticulum-c-node / rnsd --RNode KISS--> pty --> rnc_rnode --> rnc_lora_if --> rnc_sx1302 --> libloragw --> SX1302
 ```

@@ -20,5 +20,7 @@ typedef struct fake_lgw_state {
   int inject_count;
 } fake_lgw_state;
 extern fake_lgw_state fake;
+/* when set, called with "start", "send" or "reg" before the call does its work */
+extern void (*fake_event)(const char *what);
 void fake_reset(void);
 #endif

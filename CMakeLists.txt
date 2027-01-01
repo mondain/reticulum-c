@@ -995,9 +995,10 @@ if(RNC_SX1302_HAL)
         endif()
     endforeach()
     file(GLOB RNC_SX1302_RADIO_SRCS ${CMAKE_SOURCE_DIR}/mcu/radio/*.c)
-    add_executable(reticulum-c-rnode-sx1302 mcu/sx1302/rnode_sx1302.c mcu/sx1302/rnc_sx1302.c
+    add_executable(reticulum-c-rnode-sx1302 mcu/concentrator/rnode_concentrator.c mcu/sx1302/conc_sx1302.c
+        mcu/sx1302/rnc_sx1302.c
         ${RNC_SX1302_RADIO_SRCS})
-    target_include_directories(reticulum-c-rnode-sx1302 PRIVATE mcu/radio mcu/sx1302
+    target_include_directories(reticulum-c-rnode-sx1302 PRIVATE mcu/radio mcu/concentrator mcu/sx1302
         ${RNC_SX1302_HAL}/libloragw/inc)
     target_link_libraries(reticulum-c-rnode-sx1302 PRIVATE
         ${RNC_SX1302_HAL}/libloragw/libloragw.a ${RNC_SX1302_HAL}/libtools/libtinymt32.a rt m)
@@ -1041,7 +1042,46 @@ if(RNC_SX1301_HAL)
         endif()
     endforeach()
     file(GLOB RNC_SX1301_RADIO_SRCS ${CMAKE_SOURCE_DIR}/mcu/radio/*.c)
+    set(RNC_SX1301_PROGRAM_SRCS mcu/concentrator/rnode_concentrator.c mcu/sx1301/conc_sx1301.c
+        mcu/sx1301/rnc_sx1301.c ${RNC_SX1301_RADIO_SRCS})
+    add_executable(reticulum-c-rnode-sx1301 ${RNC_SX1301_PROGRAM_SRCS})
+    target_include_directories(reticulum-c-rnode-sx1301 PRIVATE mcu/radio mcu/concentrator mcu/sx1301
+        ${RNC_SX1301_HAL}/libloragw/inc)
+    target_link_libraries(reticulum-c-rnode-sx1301 PRIVATE ${RNC_SX1301_HAL}/libloragw/libloragw.a rt m)
+    target_compile_options(reticulum-c-rnode-sx1301 PRIVATE -Wall -Wextra)
+    install(TARGETS reticulum-c-rnode-sx1301 RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
     if(BUILD_TESTING)
+        # The program against the real libloragw: every configuration call must be accepted, so that it gets as far
+        # as opening the SPI device (-15). Only on a machine without that device, as its path is fixed in the library.
+        if(NOT EXISTS /dev/spidev0.0 AND NOT EXISTS /dev/spidev1.0)
+            foreach(rnc_case "915000000;500000;8;20;-15" "915000000;125000;12;0;-15" "868000000;250000;7;26;-15"
+                    "433000000;125000;8;10;-6")
+                list(GET rnc_case 0 f)
+                list(GET rnc_case 1 bw)
+                list(GET rnc_case 2 sf)
+                list(GET rnc_case 3 txp)
+                list(GET rnc_case 4 expect)
+                add_test(NAME reticulum_sx1301_library_${f}_${bw}_${sf}_${txp} COMMAND reticulum-c-rnode-sx1301
+                    --once --no-reset --freq ${f} --bw ${bw} --sf ${sf} --cr 5 --txp ${txp})
+                set_tests_properties(reticulum_sx1301_library_${f}_${bw}_${sf}_${txp} PROPERTIES
+                    PASS_REGULAR_EXPRESSION "concentrator did not start \\(${expect}\\)" LABELS "mcu;sx1301"
+                    TIMEOUT 30)
+            endforeach()
+        endif()
+        # the whole program with a stand-in card, and a real node on its pty
+        add_executable(rnode_sx1301_fake ${RNC_SX1301_PROGRAM_SRCS} mcu/sx1301/tests/fake_lgw.c
+            mcu/sx1301/tests/fake_env.c)
+        target_include_directories(rnode_sx1301_fake PRIVATE mcu/radio mcu/concentrator mcu/sx1301
+            ${RNC_SX1301_HAL}/libloragw/inc)
+        target_link_libraries(rnode_sx1301_fake PRIVATE m)
+        target_compile_options(rnode_sx1301_fake PRIVATE -Wall -Wextra)
+        find_program(RNC_BASH_SX1301 bash)
+        if(RNC_BASH_SX1301 AND TARGET reticulum-c-node AND TARGET reticulum-c-ctl)
+            add_test(NAME reticulum_sx1301_program COMMAND ${RNC_BASH_SX1301}
+                ${CMAKE_SOURCE_DIR}/mcu/sx1301/tests/test_rnode_sx1301.sh $<TARGET_FILE:rnode_sx1301_fake>
+                $<TARGET_FILE:reticulum-c-node> $<TARGET_FILE:reticulum-c-ctl>)
+            set_tests_properties(reticulum_sx1301_program PROPERTIES LABELS "mcu;sx1301" TIMEOUT 180)
+        endif()
         # the modem against a libloragw test double: no concentrator needed
         add_executable(test_sx1301 mcu/sx1301/tests/test_sx1301.c mcu/sx1301/tests/fake_lgw.c
             mcu/sx1301/rnc_sx1301.c ${RNC_SX1301_RADIO_SRCS})

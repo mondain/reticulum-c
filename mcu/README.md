@@ -703,7 +703,7 @@ no test has had a stock RNode on the other end. Sizes are the payload sent; "int
 | 2027-01-01 | Heltec V3 (serial mode, LoRa gateway, 0 dBm) and XIAO nRF52840 Wio-SX1262 (RNode mode, 2 dBm), updated in place with the 0.11.0 release images (the XIAO over serial DFU); `reticulum-c-node` from the 0.11.0 Linux archive; 915 MHz, 500 kHz, SF8, CR 4/5, airtime limit 100 % | New destinations stamped with the right time; a 30 s flood of 4 packets of 400 bytes a second next to other traffic; `/echo` and `/info` of the Heltec over LoRa | Settings of both boards unchanged. Announces passed on over the cable and over LoRa. Two other connections: 600 of 600 packets in about 1 ms; 14 of 15 messages over the flooded radio. Both requests answered, at the third try right after a restart of the board |
 
 Never run on a bench: T-Beam v1.0/v1.1, T3-S3, Heltec V2, RAK4631, Heltec T114, the ESP-IDF builds, the ESP32
-Bluetooth transport, Wi-Fi mode, and the SX1302 concentrator program (`mcu/sx1302/`).
+Bluetooth transport, Wi-Fi mode, and the SX1302 and SX1301 concentrator programs (`mcu/sx1302/`, `mcu/sx1301/`).
 
 ## Limits
 
