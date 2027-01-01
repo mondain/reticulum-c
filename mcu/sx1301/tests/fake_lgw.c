@@ -51,6 +51,7 @@ int lgw_start(void) {
     fake.start_fails--;
     return LGW_HAL_ERROR;
   }
+  fake.gps_en = 1;
   return LGW_HAL_SUCCESS;
 }
 int lgw_stop(void) {
@@ -80,10 +81,15 @@ int lgw_status(uint8_t select, uint8_t *code) {
 }
 int lgw_abort_tx(void) { return LGW_HAL_SUCCESS; }
 int lgw_get_trigcnt(uint32_t *us) {
-  if (!fake.counter_stuck)
+  if (!fake.counter_stuck && !fake.gps_en)
     fake.counter += 1000u;
   *us = fake.counter;
   return LGW_HAL_SUCCESS;
+}
+int lgw_reg_w(uint16_t id, int32_t value) {
+  if (id == LGW_GPS_EN)
+    fake.gps_en = value;
+  return 0; /* LGW_REG_SUCCESS */
 }
 int lgw_reg_r(uint16_t id, int32_t *value) {
   if (fake_event)

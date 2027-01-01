@@ -239,6 +239,9 @@ static int start(rnc_sx1301 *d, const rnc_lora_params *p) {
     fprintf(stderr, "sx1301: lgw_start failed (SPI device of the library build? GPIO lines? card power?)\n");
     return -15;
   }
+  /* the library leaves the card's counter in GPS mode, where it moves only on a GPS pulse: rnc_sx1301_health needs
+   * it running */
+  (void)lgw_reg_w(LGW_GPS_EN, 0);
   d->started = 1;
   d->running = *p;
   return 0;

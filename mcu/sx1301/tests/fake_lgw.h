@@ -9,6 +9,7 @@ typedef struct fake_lgw_state {
   int start_fails;     /* the next N lgw_start calls fail */
   int version;         /* what the version register reads; 103 on the chip */
   int counter_stuck;   /* nonzero: the card's microsecond counter stands still */
+  int gps_en;          /* set by lgw_start, as the library does: the counter then shows the last GPS pulse only */
   uint32_t counter;
   int tx_busy_polls;   /* lgw_status says "emitting" this many more times */
   struct lgw_conf_board_s board;
