@@ -15,7 +15,18 @@ program.
 
 ## Tested on hardware
 
-Not yet.
+On 2027-01-01, on a Bobcat Miner 300 G280 (kernel 6.18, lora_gateway a955619) with a XIAO nRF52840 Wio-SX1262 in RNode
+mode as the other end, same room, 915 MHz, 500 kHz, SF8, CR 4/5:
+
+| Test | Result |
+|---|---|
+| 100 packets of 60 bytes each way, 0 dBm | 100 and 100 received; RSSI -53 dBm at the card, -44 dBm at the XIAO |
+| 10 packets of 500 bytes each way | 10 and 10 received |
+| Output at 0, 10 and 20 dBm, by the XIAO's RSSI | -44, -35 and -25 dBm |
+| 16 KiB file each way through `reticulum-c-node` | Identical, 31 and 33 s |
+| The card cut off from the SPI bus for 60 s | Running again 38 s after it was back |
+
+Not tested: other bandwidths and spreading factors, powers above 20 dBm, range, long runs, and the reference `rnsd`.
 
 CI builds none of this, as it needs the library: run `ctest -L sx1301` after a change here. Those tests use the
 real library up to opening the SPI device, a stand-in for it in the driver tests, and a real `reticulum-c-node`
@@ -65,6 +76,9 @@ cmake --build build --target reticulum-c-rnode-sx1301
 | SPI | `/dev/spidev1.0` | fixed in the library |
 | Card power, high = on | `/dev/gpiochip3` line 7 | `--gpiochip`, `--power` |
 | Reset, high = reset | `/dev/gpiochip3` line 8 | `--reset` |
+
+The library prints a line for every packet sent on stdout; the program's own messages go to stderr. As a service,
+set `StandardOutput=null`.
 
 The program drives both lines itself, and releases the reset line after the pulse as the factory software did.
 `--no-reset` leaves them alone.
