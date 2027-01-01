@@ -34,6 +34,7 @@ struct rnc_mcu_app {
   uint64_t base, last_unix;
   uint64_t time_mark; /* the stored mark: no announce has left with a later time */
   int persist_time;
+  int clock_known; /* the time was given by a clock or a user, not estimated */
   uint64_t last_now_ms;
   /* transport link (platform link_up): -1 unknown, 0 down, 1 up */
   int link;
@@ -71,10 +72,17 @@ static void say(rnc_mcu_app *app, const char *message) {
 }
 
 /* ---- clock -------------------------------------------------------------- */
+/* Until the time is known the node must not refuse announces as coming from the future: this board is behind. */
+static void clock_is_known(rnc_mcu_app *app) {
+  app->clock_known = 1;
+  (void)rnc_node_set_clock_known(app->node, 1);
+}
 uint64_t rnc_mcu_app_unix(rnc_mcu_app *app, uint64_t now_ms) {
   uint64_t u = app->base + now_ms / 1000u;
   if (app->platform.unix_seconds) {
     uint64_t real = app->platform.unix_seconds(app->platform.context);
+    if (real && !app->clock_known)
+      clock_is_known(app);
     if (real > u) {
       app->base += real - u;
       u = real;
@@ -107,6 +115,7 @@ int rnc_mcu_app_set_unix(rnc_mcu_app *app, uint64_t now_ms, uint64_t unix_second
     return -1;
   app->base = unix_seconds - now_ms / 1000u;
   app->last_unix = unix_seconds;
+  clock_is_known(app);
   store_mark(app, unix_seconds); /* a time worth keeping even if nothing is announced before a reset */
   return 0;
 }
@@ -356,7 +365,8 @@ rnc_mcu_app *rnc_mcu_app_new(const rnc_mcu_platform *platform, const rnc_mcu_con
        (rnc_node_add_interface(app->node, IFACE_LORA, rnc_lora_if_bitrate(app->lora)) != RNC_OK ||
         rnc_node_interface_mtu(app->node, IFACE_LORA, RNC_LORA_MTU) != RNC_OK)) ||
       rnc_node_add_destination(app->node, &app->identity, RNC_MCU_APP_NAME, NULL, 0,
-                               app->destination) != RNC_OK)
+                               app->destination) != RNC_OK ||
+      rnc_node_set_clock_known(app->node, 0) != RNC_OK)
     goto fail;
   {
     /* RNS 1.6: a destination stamp loaded through the console is verified and announced with; the board never searches.

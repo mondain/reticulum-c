@@ -489,6 +489,10 @@ rnc_result rnc_node_known_export(const rnc_node *node, void *output,
 rnc_result rnc_node_known_import(rnc_node *node, const void *input,
                                  size_t size);
 rnc_result rnc_node_poll(rnc_node *node, rnc_node_event *event);
+/* Whether the unix time given to the node is the real time; a new node takes it that it is, and refuses an announce
+ * from more than 300 seconds in the future. With 0 (a device without a clock, whose time is behind by an unknown
+ * amount) such an announce is accepted like any other: everyone with the right time would seem to be in the future. */
+rnc_result rnc_node_set_clock_known(rnc_node *node, int known);
 /* On whose account the event was made that rnc_node_poll gave last: the interface whose packet caused it, 0 for the
  * node itself (and the application on it), or RNC_NODE_SOURCE_SCHEDULE for an announce or an answer to a path request
  * that waited for its turn. A host with more to send than an interface takes can share the interface by it. */

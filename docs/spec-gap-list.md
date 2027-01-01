@@ -46,7 +46,7 @@ The native MCU firmware (PlatformIO boards, see [mcu/README.md](../mcu/README.md
 | IMPL | Packet header flags, hops, transport_id, contexts 0-14 and 250-255 | `src/packet.c` |
 | IMPL | Packet hash | |
 | IMPL | Transport vs endpoint mode | |
-| IMPL | Announce validation, path learning, freshness, 300s future-timestamp reject | `node.c` |
+| IMPL | Announce validation, path learning, freshness, 300s future-timestamp reject (not in the reference; off for a node without a clock) | `node.c` |
 | IMPL | Announce rebroadcast with jitter, HEADER_2 rewrite | |
 | IMPL | Announce bandwidth cap, lowest-hops-first | Configurable per interface through `rnc_interface_policy` and daemon `announce_cap`; default 2% |
 | IMPL | Path request/response (context 11), tag dedup, 15s pending table | |

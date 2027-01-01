@@ -1507,6 +1507,10 @@ short connections against a daemon) and `reticulum_node_process_status_options_r
   dropped until half its queue is sent. Every other kind of interface has the same limit but is not closed for it.
   The rate guessed for I2P (256 kbit/s) spaces out announces only, as in the reference; data used to be held to
   it too.
+- Announces from the future. A node refuses an announce stamped more than 300 seconds ahead of its time; the
+  reference has no such rule. A node told that its time is only an estimate (`rnc_node_set_clock_known`) takes them:
+  the board firmware does so until a clock source or the user has given the time
+  (`reticulum_node_future_announce`, `mcu/tests/test_clock.c`).
 - Slow interfaces (below 80 kbit/s: most LoRa settings, KISS, AX.25). The node never waits for one, like the
   reference, which queues without a limit. Here the queue is 32 packets and is shared: when it is full, the
   interface whose packets take the most places loses its newest one, and the senders take turns. The node's own

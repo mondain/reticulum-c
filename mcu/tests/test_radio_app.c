@@ -532,9 +532,9 @@ static int has16(const uint8_t *hay, size_t n, const uint8_t needle[16]) {
   return 0;
 }
 static void test_host_announce_through_gateway(void) {
-  static const int64_t offsets[] = {0, 156, 2000};
+  static const int64_t offsets[] = {0, 156, 2000, 90 * 86400};
   unsigned pass;
-  for (pass = 0; pass < 3; pass++) {
+  for (pass = 0; pass < sizeof(offsets) / sizeof(*offsets); pass++) {
     sim_medium med;
     board a;
     client c;
@@ -561,11 +561,8 @@ static void test_host_announce_through_gateway(void) {
     fn = unescape_hdlc(a.pl.out, a.pl.out_len, flat);
     /* the gateway's own announce is there as a control */
     CHECK(has16(flat, fn, a.dest));
-    /* a host clock up to the 300 s limit ahead of the board's is fine; 2000 s ahead is not */
-    if (offsets[pass] <= 300)
-      CHECK(has16(flat, fn, dest));
-    else
-      CHECK(!has16(flat, fn, dest));
+    /* the board's clock only estimates the time, so a host may be ahead of it by any amount */
+    CHECK(has16(flat, fn, dest));
     rnc_requester_free(c.req);
     rnc_node_free(c.node);
     rnc_mcu_app_free(a.app);

@@ -246,6 +246,65 @@ static void restarts(void) {
   rnc_mcu_app_free(app);
 }
 
+/* Gives the board an announce of a new peer made at `unix_seconds`; 1 if it knows the way there afterwards. */
+static int hears(rnc_mcu_app *app, fake *f, uint64_t now_ms, uint64_t unix_seconds) {
+  static fake peer;
+  static rnc_identity identity;
+  static rnc_packet packet;
+  static uint8_t wire[RNC_MAX_MTU];
+  size_t wire_size = 0;
+  if (!peer.seed)
+    peer.seed = 4242;
+  CHECK(rnc_identity_generate(&identity, peer_random, &peer) == RNC_OK);
+  CHECK(rnc_announce_create(&identity, "clock.test", NULL, 0, unix_seconds, peer_random, &peer, &packet) == RNC_OK);
+  CHECK(rnc_packet_encode(&packet, wire, sizeof(wire), &wire_size) == RNC_OK);
+  CHECK(rnc_hdlc_encode(wire, wire_size, f->rx, sizeof(f->rx), &f->rx_size) == RNC_OK);
+  f->rx_at = 0;
+  rnc_mcu_app_step(app, now_ms);
+  CHECK(f->rx_at == f->rx_size);
+  return rnc_node_hops_to(rnc_mcu_app_node(app), packet.destination, now_ms) == 1u;
+}
+/* A board that only estimates the time is behind by an unknown amount and must not judge others by it; one that has
+ * been given the time refuses the future, until the next restart. */
+static void others_ahead(void) {
+  static fake f;
+  rnc_mcu_platform p;
+  rnc_mcu_app *app;
+  const uint64_t real = (uint64_t)RNC_MCU_BUILD_EPOCH + 90u * 86400u;
+  memset(&f, 0, sizeof(f));
+  f.seed = 11;
+  p = platform(&f, 0);
+  app = rnc_mcu_app_new(&p, NULL);
+  CHECK(app);
+  CHECK(hears(app, &f, 1000, real));
+  CHECK(rnc_mcu_app_set_unix(app, 2000, real) == 0);
+  CHECK(hears(app, &f, 3000, real + 200));
+  CHECK(!hears(app, &f, 4000, real + 400));
+  rnc_mcu_app_free(app);
+  app = rnc_mcu_app_new(&p, NULL); /* off for a day */
+  CHECK(app);
+  CHECK(hears(app, &f, 1000, real + 86400));
+  rnc_mcu_app_free(app);
+
+  /* a clock source: not set at first, then set, then lost (the time goes on from there) */
+  f.real_unix = 0;
+  p = platform(&f, 1);
+  app = rnc_mcu_app_new(&p, NULL);
+  CHECK(app);
+  CHECK(hears(app, &f, 1000, real + 2u * 86400u));
+  f.real_unix = real + 2u * 86400u;
+  CHECK(!hears(app, &f, 2000, real + 3u * 86400u));
+  f.real_unix = 0;
+  CHECK(!hears(app, &f, 3000, real + 3u * 86400u));
+  rnc_mcu_app_free(app);
+  /* set from the start */
+  f.real_unix = real + 2u * 86400u;
+  app = rnc_mcu_app_new(&p, NULL);
+  CHECK(app);
+  CHECK(!hears(app, &f, 1000, real + 3u * 86400u));
+  rnc_mcu_app_free(app);
+}
+
 int main(void) {
   fake f;
   rnc_mcu_platform p;
@@ -285,6 +344,7 @@ int main(void) {
   rnc_mcu_app_free(app);
 
   restarts();
+  others_ahead();
 
   /* a real clock wins, and is never moved back by the estimate */
   f.real_unix = UINT64_C(1900000000);
