@@ -2249,7 +2249,7 @@ static void slow_share_test(void) {
   slow_rig s;
   int flooder, other, quiet;
   unsigned i, sent = 0;
-  uint32_t serial = 0;
+  uint32_t serial = 0, before;
   slow_open(&s);
   flooder = bp_connect(&s.b, 0);
   other = bp_connect(&s.b, 0);
@@ -2273,14 +2273,19 @@ static void slow_share_test(void) {
   CHECK(s.arrived[1] >= 35 && s.arrived[2] >= 35);
   CHECK(s.arrived[1] <= s.arrived[2] + 2 && s.arrived[2] <= s.arrived[1] + 2);
   CHECK(!s.out_of_order);
-  /* what the node sends itself does not make room for the others, and has its turn like them */
+  /* what the node sends itself does not make room for the others, and has its turn like them (20 turns in a minute) */
+  slow_run(&s, 100000); /* nothing is left of the traffic so far */
+  CHECK(!slow_status(&s).queued_frames);
+  before = s.arrived[1];
   for (i = 0; i < 20; ++i)
     slow_send(&s, -1, 4, i + 1, 400);
   for (i = 0; i < 600; ++i) {
     slow_send(&s, flooder, 1, ++serial, 400);
     slow_run(&s, 100);
   }
-  CHECK(s.arrived[4] >= 9 && !s.out_of_order);
+  before = s.arrived[1] - before;
+  CHECK(s.arrived[4] >= 8 && before >= 8 && s.arrived[4] <= before + 3 && before <= s.arrived[4] + 3);
+  CHECK(!s.out_of_order);
   /* with its queue full of its own packets it gives none up */
   for (i = 0; i < 400 && slow_status(&s).queued_frames; ++i)
     slow_run(&s, 1000);
@@ -2303,6 +2308,27 @@ static void slow_share_test(void) {
   close(flooder);
   close(other);
   close(quiet);
+  slow_close(&s);
+  /* the busiest sender loses its newest packets: those that waited longest still go out */
+  slow_open(&s);
+  flooder = bp_connect(&s.b, 0);
+  other = bp_connect(&s.b, 0);
+  slow_udp(&s, 1200, RNC_MODE_FULL, 0);
+  slow_run(&s, 5000); /* an announce has left the air */
+  for (i = 0; i < RNC_HOST_QUEUE_FRAMES + 1u; ++i) {
+    slow_send(&s, flooder, 1, i + 1, 200);
+    slow_run(&s, 10);
+  }
+  CHECK(slow_status(&s).queued_frames == RNC_HOST_QUEUE_FRAMES && !slow_status(&s).dropped_packets);
+  for (i = 0; i < 5; ++i) {
+    slow_send(&s, other, 2, i + 1, 200);
+    slow_run(&s, 10);
+  }
+  CHECK(slow_status(&s).queued_frames == RNC_HOST_QUEUE_FRAMES && slow_status(&s).dropped_packets == 5);
+  slow_run(&s, 100000);
+  CHECK(s.arrived[2] == 5 && s.arrived[1] == RNC_HOST_QUEUE_FRAMES + 1u - 5u && s.last[1] == s.arrived[1]);
+  close(flooder);
+  close(other);
   slow_close(&s);
   puts("host slow interface sharing tests passed");
 }
