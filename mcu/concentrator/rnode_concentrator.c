@@ -97,6 +97,23 @@ static int pty_write(void *c, const uint8_t *data, size_t size) {
   return (int)done;
 }
 
+/* The host sends the same settings again every few seconds: each refused value is logged once, until it changes. */
+static void on_refused(void *c, uint8_t command, int32_t value) {
+  static const struct {
+    const char *before, *after;
+  } WORDS[] = {{"", " Hz"}, {"bandwidth ", " Hz"}, {"", " dBm"}, {"spreading factor ", ""}, {"coding rate 4/", ""}};
+  static int32_t last[5];
+  static uint8_t seen[5];
+  const unsigned i = command - 1u;
+  (void)c;
+  if (i >= 5u || (seen[i] && last[i] == value))
+    return;
+  seen[i] = 1;
+  last[i] = value;
+  fprintf(stderr, "%s: setting refused: %s%d%s. This card takes %s\n", rnc_conc.name, WORDS[i].before, (int)value,
+          WORDS[i].after, rnc_conc.limits);
+}
+
 static void usage(const char *argv0) {
   fprintf(stderr,
           "usage: %s [options]\n"
@@ -195,6 +212,7 @@ int main(int argc, char **argv) {
   rnc_lora_if_init(&li, modem, &hal, random32, NULL, (uint32_t)(airtime * 100.0 + 0.5));
   rnc_rnode_init(&rn, &li, 0x70, 0x71, 0x42);
   rnc_rnode_set_limits(&rn, rnc_conc.sf_min, rnc_conc.txp_max);
+  rn.refused = on_refused;
 
   if (rnc_conc.stay_up) { /* a host may open the pty whatever becomes of the start below */
     printf("pty=%s\n", ptsname(master));

@@ -53,5 +53,7 @@ static void errors(uint32_t *rx, uint32_t *tx) {
 }
 
 const rnc_conc_backend rnc_conc = {
-    .name = "sx1302", .usage = USAGE, .options = OPTIONS, .sf_min = 5, .txp_max = 27, .option = option,
+    .name = "sx1302",
+    .limits = "150 to 1000 MHz; 125, 250 or 500 kHz; spreading factor 5 to 12; 0 to 27 dBm",
+    .usage = USAGE, .options = OPTIONS, .sf_min = 5, .txp_max = 27, .option = option,
     .open = open_modem, .close = close_modem, .errors = errors};

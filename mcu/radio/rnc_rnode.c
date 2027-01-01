@@ -128,6 +128,44 @@ static int chip_accepts(const rnc_rnode *rn, const rnc_lora_params *candidate) {
   return rn->li->modem->ops->check(rn->li->modem, &p) == 0;
 }
 
+/* tells the owner when `value` is one this radio cannot do, whatever the other settings are */
+static void report_refused(rnc_rnode *rn, uint8_t cmd, int32_t value) {
+  rnc_lora_params p = {915000000u, 125000u, 7, 5, 10, 0};
+  int refused = 0;
+  if (!rn->refused)
+    return;
+  if (rn->sf_min > p.sf)
+    p.sf = rn->sf_min;
+  if (rn->txp_max < p.txp_dbm)
+    p.txp_dbm = rn->txp_max;
+  switch (cmd) {
+  case CMD_FREQUENCY:
+    refused = value < 137000000 || value > 1020000000;
+    p.freq_hz = (uint32_t)value;
+    break;
+  case CMD_BANDWIDTH:
+    refused = rnc_lora_bw_index((uint32_t)value) < 0;
+    p.bw_hz = (uint32_t)value;
+    break;
+  case CMD_TXPOWER:
+    refused = value < -9 || value > rn->txp_max;
+    p.txp_dbm = (int8_t)value;
+    break;
+  case CMD_SF:
+    refused = value < rn->sf_min || value > (int32_t)RNC_LORA_SF_MAX;
+    p.sf = (uint8_t)value;
+    break;
+  case CMD_CR:
+    refused = value < 5 || value > 8;
+    p.cr = (uint8_t)value;
+    break;
+  default: return;
+  }
+  if (refused ||
+      (rn->li && rn->li->modem->ops->check && rn->li->modem->ops->check(rn->li->modem, &p) != 0))
+    rn->refused(rn->refused_context, cmd, value);
+}
+
 /* a setting changed while the radio is on: apply it, and tell the host if the chip refused */
 static void settings_changed(rnc_rnode *rn) {
   if (rn->on && apply_radio(rn) != 0) {
@@ -261,6 +299,7 @@ static void handle(rnc_rnode *rn, uint8_t cmd, const uint8_t *data, size_t size,
     if (size == 4u) {
       uint32_t f = get32(data);
       rnc_lora_params cand = rn->p;
+      report_refused(rn, cmd, f > 0x7FFFFFFFu ? 0x7FFFFFFF : (int32_t)f);
       if (f < 137000000u || f > 1020000000u)
         break;
       cand.freq_hz = f;
@@ -275,6 +314,7 @@ static void handle(rnc_rnode *rn, uint8_t cmd, const uint8_t *data, size_t size,
   case CMD_BANDWIDTH:
     if (size == 4u) {
       uint32_t bw = get32(data);
+      report_refused(rn, cmd, bw > 0x7FFFFFFFu ? 0x7FFFFFFF : (int32_t)bw);
       if (rnc_lora_bw_index(bw) < 0)
         break;
       rn->p.bw_hz = bw;
@@ -287,6 +327,7 @@ static void handle(rnc_rnode *rn, uint8_t cmd, const uint8_t *data, size_t size,
     if (size == 1u) {
       int8_t dbm = (int8_t)data[0];
       rnc_lora_params cand = rn->p;
+      report_refused(rn, cmd, dbm);
       if (dbm < -9 || dbm > rn->txp_max)
         break;
       cand.txp_dbm = dbm;
@@ -300,6 +341,7 @@ static void handle(rnc_rnode *rn, uint8_t cmd, const uint8_t *data, size_t size,
     break;
   case CMD_SF:
     if (size == 1u) {
+      report_refused(rn, cmd, data[0]);
       if (data[0] < rn->sf_min || data[0] > RNC_LORA_SF_MAX)
         break;
       rn->p.sf = data[0];
@@ -310,6 +352,7 @@ static void handle(rnc_rnode *rn, uint8_t cmd, const uint8_t *data, size_t size,
     break;
   case CMD_CR:
     if (size == 1u) {
+      report_refused(rn, cmd, data[0]);
       if (data[0] < 5u || data[0] > 8u)
         break;
       rn->p.cr = data[0];

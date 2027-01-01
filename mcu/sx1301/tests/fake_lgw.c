@@ -14,11 +14,15 @@ void fake_reset(void) {
 
 int lgw_board_setconf(struct lgw_conf_board_s c) {
   fake.config_calls++;
+  if (fake.started)
+    return LGW_HAL_ERROR;
   fake.board = c;
   return LGW_HAL_SUCCESS;
 }
 int lgw_rxrf_setconf(uint8_t chain, struct lgw_conf_rxrf_s c) {
   fake.config_calls++;
+  if (fake.started)
+    return LGW_HAL_ERROR;
   if (chain >= LGW_RF_CHAIN_NB || (c.type != LGW_RADIO_TYPE_SX1255 && c.type != LGW_RADIO_TYPE_SX1257))
     return LGW_HAL_ERROR; /* as the library: the type is checked even for a disabled radio */
   fake.rf[chain] = c;
@@ -26,6 +30,8 @@ int lgw_rxrf_setconf(uint8_t chain, struct lgw_conf_rxrf_s c) {
 }
 int lgw_rxif_setconf(uint8_t chain, struct lgw_conf_rxif_s c) {
   fake.config_calls++;
+  if (fake.started)
+    return LGW_HAL_ERROR;
   if (chain >= LGW_IF_CHAIN_NB)
     return LGW_HAL_ERROR;
   fake.chain[chain] = c;
@@ -34,6 +40,8 @@ int lgw_rxif_setconf(uint8_t chain, struct lgw_conf_rxif_s c) {
 int lgw_txgain_setconf(struct lgw_tx_gain_lut_s *c) {
   int i;
   fake.config_calls++;
+  if (fake.started)
+    return LGW_HAL_ERROR;
   if (c->size < 1 || c->size > TX_GAIN_LUT_SIZE_MAX)
     return LGW_HAL_ERROR;
   for (i = 0; i < c->size; i++) /* the limits loragw_hal.c enforces */
@@ -52,10 +60,12 @@ int lgw_start(void) {
     return LGW_HAL_ERROR;
   }
   fake.gps_en = 1;
+  fake.started = 1;
   return LGW_HAL_SUCCESS;
 }
 int lgw_stop(void) {
   fake.stops++;
+  fake.started = 0;
   return LGW_HAL_SUCCESS;
 }
 int lgw_receive(uint8_t max, struct lgw_pkt_rx_s *p) {
@@ -74,7 +84,7 @@ int lgw_send(struct lgw_pkt_tx_s t) {
 }
 int lgw_status(uint8_t select, uint8_t *code) {
   (void)select;
-  *code = fake.tx_busy_polls > 0 ? TX_EMITTING : TX_FREE;
+  *code = fake.tx_stuck || fake.tx_busy_polls > 0 ? TX_EMITTING : TX_FREE;
   if (fake.tx_busy_polls > 0)
     fake.tx_busy_polls--;
   return LGW_HAL_SUCCESS;

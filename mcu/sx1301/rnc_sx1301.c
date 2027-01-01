@@ -18,6 +18,7 @@
 #define CLOCK_RADIO_STEP_HZ 700000u /* radio 1 above radio 0, as in the factory settings */
 #define FETCH_INTERVAL_US 3000u
 #define TX_SLACK_US 1000000u /* poll_tx gives up this long after the expected end */
+#define FAILED_SENDS_MAX 3u /* in a row: the card counts as failed */
 #define RETRY_FIRST_S 5u
 #define RETRY_MAX_S 60u
 #define RXQ_N (sizeof(((rnc_sx1301 *)0)->rxq) / sizeof(((rnc_sx1301 *)0)->rxq[0]))
@@ -145,6 +146,7 @@ static void stop(rnc_sx1301 *d) {
     lgw_stop();
   d->started = 0;
   d->have_counter = 0;
+  d->failed_sends = 0;
   forget_frames(d);
 }
 
@@ -358,6 +360,7 @@ static int op_start_tx(rnc_modem *m, const uint8_t *frame, size_t size) {
   memcpy(t.payload, frame, size);
   if (lgw_send(t) != LGW_HAL_SUCCESS) {
     d->tx_errors++;
+    d->failed_sends++;
     return -1;
   }
   d->tx_toa_us = rnc_lora_toa_us(&d->running, size);
@@ -380,12 +383,14 @@ static int op_poll_tx(rnc_modem *m) {
     code = TX_STATUS_UNKNOWN;
   if (code == TX_FREE) {
     d->tx_active = 0;
+    d->failed_sends = 0;
     return 1;
   }
   if (elapsed > d->tx_toa_us + TX_SLACK_US) {
     lgw_abort_tx();
     d->tx_active = 0;
     d->tx_errors++;
+    d->failed_sends++;
     return -1;
   }
   return 0;
@@ -463,6 +468,8 @@ int rnc_sx1301_health(rnc_sx1301 *d) {
     why = "does not answer";
   else if (lgw_get_trigcnt(&counter) != LGW_HAL_SUCCESS || (d->have_counter && counter == d->last_counter))
     why = "clock stands still";
+  else if (d->failed_sends >= FAILED_SENDS_MAX)
+    why = "transmissions do not end";
   if (!why) {
     d->last_counter = counter;
     d->have_counter = 1;

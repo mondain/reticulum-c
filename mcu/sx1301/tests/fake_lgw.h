@@ -11,6 +11,8 @@ typedef struct fake_lgw_state {
   int counter_stuck;   /* nonzero: the card's microsecond counter stands still */
   int gps_en;          /* set by lgw_start, as the library does: the counter then shows the last GPS pulse only */
   uint32_t counter;
+  int started;         /* the library refuses every setconf call while the card runs */
+  int tx_stuck;        /* nonzero: a transmission never ends */
   int tx_busy_polls;   /* lgw_status says "emitting" this many more times */
   struct lgw_conf_board_s board;
   struct lgw_conf_rxrf_s rf[LGW_RF_CHAIN_NB];

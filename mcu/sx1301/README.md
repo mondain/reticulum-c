@@ -41,10 +41,11 @@ explicit header, CRC on, standard IQ.
 Radio 1 supplies the chip's clock, so it is enabled as well, without transmit. With it off the card starts
 without an error and receives nothing.
 
-If the card does not start or stops answering (checked every 10 s), the program stays up, tells the host the radio
-is off, turns the card's power off and on, and tries again: after 5 s, then 10, 20, 40 and 60 s. The pty is there
-before the card is first started, because `reticulum-c-node` gives up for good on a port that is missing when it
-starts.
+If the card does not start, stops answering or cannot end three transmissions in a row (checked every 10 s), the
+program stays up and tells the host the radio is off. When the host next asks for the radio (`reticulum-c-node` asks
+about once a second), it turns the card's power off and on and starts it again. After a failed start it waits at
+least 5 s before the next, then 10, 20, 40 and 60 s. The pty is there before the card is first started, because
+`reticulum-c-node` gives up for good on a port that is missing when it starts.
 
 Limits, from the chip or the library:
 
@@ -55,6 +56,8 @@ Limits, from the chip or the library:
   restarts the card. Give the host's setting at launch (`--freq --bw --sf --txp`), so that the host is answered at once.
 - Power: -6 to 26 dBm, from the card's factory gain table. A power between two entries uses the lower one, and the
   program says so. The output was not measured.
+
+A setting the card cannot do is refused, and the log says which one and what the card takes.
 
 ## Build
 

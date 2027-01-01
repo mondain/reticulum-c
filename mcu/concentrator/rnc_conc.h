@@ -11,6 +11,7 @@
 
 typedef struct rnc_conc_backend {
   const char *name;
+  const char *limits;           /* the settings the chip takes, in words, for the log */
   const char *usage;            /* the help lines of the chip's options */
   const struct option *options; /* the chip's long options, ended by a zero entry; values from 256 */
   uint8_t sf_min;

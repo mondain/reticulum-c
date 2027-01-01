@@ -187,6 +187,33 @@ static int health(void) {
   return 0;
 }
 
+/* sends one frame and waits for its end: what poll_tx says then */
+static int send_one(void) {
+  static const uint8_t frame[20] = {1};
+  int i, r = 0;
+  if (dev.modem.ops->start_tx(&dev.modem, frame, sizeof(frame)) != 0)
+    return -2;
+  for (i = 0; i < 5000 && r == 0; i++, clock_us += 1000u)
+    r = dev.modem.ops->poll_tx(&dev.modem);
+  return r;
+}
+
+static int dead_transmitter(void) {
+  setup();
+  CHECK(init(&BASE) == 0 && send_one() == 1);
+  fake.tx_stuck = 1;
+  CHECK(send_one() == -1 && send_one() == -1);
+  CHECK(rnc_sx1301_health(&dev) == 0); /* may be chance */
+  fake.tx_stuck = 0;
+  CHECK(send_one() == 1);
+  fake.tx_stuck = 1;
+  CHECK(send_one() == -1 && send_one() == -1 && rnc_sx1301_health(&dev) == 0); /* not in a row */
+  CHECK(send_one() == -1 && rnc_sx1301_health(&dev) == -1);
+  fake.tx_stuck = 0;
+  CHECK(init(&BASE) == 0 && fake.starts == 2 && rnc_sx1301_health(&dev) == 0 && send_one() == 1);
+  return 0;
+}
+
 static int backoff(void) {
   static const unsigned WAIT[] = {5, 10, 20, 40, 60, 60};
   size_t i;
@@ -221,7 +248,8 @@ int main(void) {
            {"refused", refused},             {"restart_rules", restart_rules},
            {"split_and_loopback", split_and_loopback},
            {"bad_frames_dropped", bad_frames_dropped},
-           {"health", health},               {"backoff", backoff}};
+           {"health", health},               {"dead_transmitter", dead_transmitter},
+           {"backoff", backoff}};
   size_t i;
   int failed = 0;
   for (i = 0; i < sizeof(T) / sizeof(T[0]); i++) {

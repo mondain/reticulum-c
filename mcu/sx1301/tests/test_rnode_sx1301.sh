@@ -69,6 +69,19 @@ wait_for 5 "first start of the card" more '^start' 0
 grep -q 'link=0' "$T/log" && fail "the card was started before the link existed"
 kill -0 "$program" 2>/dev/null || fail "the program ended after a failed start"
 
+# settings the card cannot do, as a host sends them: SF6, 27 dBm, 433 MHz, 62.5 kHz; then "host leaves"
+refused() { grep -q "refused: $1" "$T/program.log"; }
+for round in 1 2; do
+  printf '\xC0\x04\x06\xC0\x03\x1B\xC0\x01\x19\xCF\x0E\x40\xC0\x02\x00\x00\xF4\x24\xC0\x0A\xFF\xC0' > "$T/radio"
+  sleep 0.3
+done
+for reason in "spreading factor 6" "27 dBm" "433000000 Hz" "bandwidth 62500 Hz"; do
+  wait_for 3 "reason in the log for $reason" refused "$reason"
+done
+[ "$(grep -c 'refused: ' "$T/program.log")" = 4 ] || fail "a refusal is logged more than once"
+timeout 0.5 cat "$T/radio" > /dev/null # the replies
+echo "ok: refused settings are logged"
+
 start_node
 wait_for 40 "interface after two failed starts" up
 [ "$(count 'start fail')" = 2 ] && [ "$(count 'start good')" = 1 ] || fail "starts of the card"

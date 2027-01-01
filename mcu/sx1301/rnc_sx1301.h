@@ -65,6 +65,7 @@ typedef struct rnc_sx1301 {
   /* transmission in flight */
   uint64_t tx_start_us, tx_toa_us;
   int tx_active;
+  unsigned failed_sends; /* in a row */
   uint32_t fetch_errors, tx_errors;
 } rnc_sx1301;
 
@@ -74,7 +75,7 @@ void rnc_sx1301_init(rnc_sx1301 *d, const rnc_sx1301_config *cfg);
 void rnc_sx1301_close(rnc_sx1301 *d);
 /* Drops received frames still waiting in the card and in the local queue. */
 void rnc_sx1301_flush(rnc_sx1301 *d);
-/* Whether the card still answers and its clock runs: 0 good (or not started), -1 failed. After
+/* Whether the card still answers, its clock runs and its last transmissions ended: 0 good (or not started), -1 failed. After
  * -1 the card counts as stopped, so the next init starts it again. Call it about once a second,
  * never twice within a few microseconds: the card's counter must have moved. */
 int rnc_sx1301_health(rnc_sx1301 *d);
