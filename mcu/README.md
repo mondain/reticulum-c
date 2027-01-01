@@ -342,12 +342,12 @@ DETECT and the version request to the UART characteristic returned c0 08 46 c0 c
 (detect OK, firmware 1.74) as notifications. Unpaired, notifications stayed off and a write
 request was refused. The ESP32 Bluetooth transport was only compiled (all five ESP32
 environments), not run on hardware then. This was with the older pairing method.
-Secure Connections (T-Beam Supreme, 2026-12-31, the first run of the ESP32 transport on a board), from a
-Linux PC (BlueZ): pairing with the PIN and DETECT over the UART characteristics worked, also after a
-restart of the board; refused were the same PIN a second time, the right PIN after three wrong ones (also
-after a restart), a device that cannot type a PIN, and the paired PC after another PIN was set. NOT
-verified: pairing an nRF52840 board with Secure Connections (a XIAO nRF52840 starts and advertises), and
-phones with any board.
+Secure Connections (T-Beam Supreme and XIAO nRF52840 Wio-SX1262, 2026-12-31, the first run of the ESP32
+transport on a board), from a Linux PC (BlueZ): on both, pairing with the PIN and DETECT over the UART
+characteristics worked, also after a restart of the board; refused were the same PIN a second time, the right
+PIN after three wrong ones (also after a restart), a device that cannot type a PIN, and the paired PC after
+another PIN was set. On the XIAO the PC was also refused after the PIN was cleared and the same one set
+again. NOT verified: phones with this pairing.
 Sideband (Android), T-Echo, 2026-11-15: after pairing the phone with the PIN in Android's
 Bluetooth settings, Sideband connected over BLE once "Connect using Bluetooth" and "Device
 requires BLE" were on and Sideband was restarted (its "Bluetooth" without BLE is classic
