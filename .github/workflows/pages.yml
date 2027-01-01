@@ -43,11 +43,7 @@ jobs:
         with:
           ref: ${{ inputs.release_tag || github.sha }}
           persist-credentials: false
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.platformio
-          key: platformio-${{ matrix.group }}-${{ hashFiles('mcu/build-platformio.sh', 'mcu/platformio/platformio.ini', 'mcu/platformio/boards/*.json') }}
-          restore-keys: platformio-${{ matrix.group }}-
+      # No cache: what is published is built from freshly downloaded packages.
       - name: Build exact board firmware without embedded credentials
         env:
           RNC_RELEASE: '1'
