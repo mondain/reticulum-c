@@ -1,4 +1,5 @@
 #include <reticulum_c/rnc_buffer.h>
+#include <reticulum_c/rnc_link.h>
 #include <reticulum_c/rnc_transfer.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -95,6 +96,7 @@ static void wire_note(const rnc_packet *packet) {
     max_wire = wire;
   wire_total += wire;
 }
+static unsigned pump_rounds = 100000; /* fewer: a transfer takes many steps, for what happens in the middle of one */
 static void pump(net *n, unsigned steps) {
   unsigned i;
   for (i = 0; i < steps; i++) {
@@ -108,7 +110,7 @@ static void pump(net *n, unsigned steps) {
     CHECK(rnc_transfer_client_tick(n->xfer, UNIX, n->now) == RNC_OK);
     /* a window of parts can be larger than a node's queue of undelivered events, so move a few packets each way at a
      * time and let each side take what it was handed before more arrives, as a host does */
-    for (rounds = 0, moved = 1; moved && rounds < 100000; rounds++) {
+    for (rounds = 0, moved = 1; moved && rounds < pump_rounds; rounds++) {
       moved = 0;
       CHECK(rnc_transfer_listener_tick(n->listener, UNIX, n->now) == RNC_OK);
       CHECK(rnc_transfer_client_tick(n->xfer, UNIX, n->now) == RNC_OK);
@@ -677,6 +679,61 @@ static void stream_arguments(void) {
   CHECK(rnc_transfer_listener_new(n.server, &n.server_id, n.destination, &cfg, rng, NULL) == NULL);
   teardown(&n);
 }
+/* Opens a link to the listener as a peer would that then says nothing more. The link itself is kept by nobody: its
+ * proof is ignored, and the listener holds the slot until the link times out. */
+static rnc_result silent_link(net *n) {
+  rnc_route route;
+  rnc_link *l = rnc_link_new(rng, NULL);
+  rnc_link_event le;
+  rnc_node_event e;
+  rnc_result r = RNC_AGAIN;
+  CHECK(l && rnc_node_lookup(n->client, n->destination, n->now, &route) == RNC_OK);
+  CHECK(rnc_link_open(l, &route.announce, n->now) == RNC_OK);
+  while (rnc_link_poll(l, &le) == RNC_OK)
+    if (le.type == RNC_LINK_SEND)
+      CHECK(rnc_node_input(n->server, 1, &le.packet, UNIX, n->now) == RNC_OK);
+  rnc_link_free(l);
+  while (rnc_node_poll(n->server, &e) == RNC_OK)
+    if (e.type == RNC_NODE_LOCAL) {
+      rnc_result got = rnc_transfer_listener_input(n->listener, &e, UNIX, n->now);
+      if ((e.packet.flags & 3u) == RNC_LINKREQUEST)
+        r = got;
+    } else if (e.type == RNC_NODE_SEND)
+      CHECK(rnc_node_input(n->client, 1, &e.packet, UNIX, n->now) == RNC_OK);
+  return r;
+}
+/* Links that never identify or send anything do not keep a sender out, and do not end a transfer under way. */
+static void full_listener(void) {
+  unsigned open;
+  for (open = 0; open < 2; open++) { /* an allow list, and a listener for everyone */
+    net n;
+    uint8_t *data = malloc(60000), out[16];
+    rnc_transfer_result r;
+    unsigned i, meanwhile = 0;
+    CHECK(data && rng(NULL, data, 60000) == RNC_OK);
+    setup(&n, open ? 2 : 1, 0);
+    for (i = 0; i < RNC_TRANSFER_LINKS; i++)
+      CHECK(silent_link(&n) == RNC_OK);
+    CHECK(rnc_transfer_listener_link_count(n.listener) == RNC_TRANSFER_LINKS);
+    CHECK(rnc_transfer_send(n.xfer, n.destination, &n.client_id, (const uint8_t *)"a", 1, data, 60000, 1, 600000,
+                            UNIX, n.now) == RNC_OK);
+    pump_rounds = 2;
+    for (i = 0; i < 2000 && rnc_transfer_client_poll(n.xfer, &r, out, sizeof(out)) != RNC_OK; i++) {
+      double done = 0;
+      pump(&n, 1);
+      if (rnc_transfer_client_progress(n.xfer, 1, &done) == RNC_OK && done > 0 && done < 1) { /* it is under way */
+        CHECK(silent_link(&n) == RNC_OK);
+        ++meanwhile;
+      }
+    }
+    pump_rounds = 100000;
+    CHECK(i < 2000 && r.status == RNC_TRANSFER_DONE);
+    CHECK(meanwhile > RNC_TRANSFER_LINKS);
+    CHECK(n.received == 1 && n.received_size == 60000 && !memcmp(n.received_data, data, 60000));
+    free(data);
+    teardown(&n);
+  }
+}
 int main(int argc, char **argv) {
   CHECK(argc == 2);
   if (!strcmp(argv[1], "send"))
@@ -713,6 +770,8 @@ int main(int argc, char **argv) {
     stream_failure();
   else if (!strcmp(argv[1], "stream_fetch_refused"))
     stream_fetch_refused();
+  else if (!strcmp(argv[1], "full_listener"))
+    full_listener();
   else if (!strcmp(argv[1], "stream_arguments"))
     stream_arguments();
   else

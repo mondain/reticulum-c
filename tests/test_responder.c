@@ -245,11 +245,12 @@ static rnc_result extra_link(net *n) {
   while (rnc_node_poll(n->server, &e) == RNC_OK)
     if (e.type == RNC_NODE_LOCAL)
       r = rnc_responder_input(n->responder, &e, UNIX, n->now);
+    else if (e.type == RNC_NODE_SEND)
+      CHECK(rnc_node_input(n->client, 1, &e.packet, UNIX, n->now) == RNC_OK);
   n->now += 10;
   return r;
 }
-/* A full table refuses new links, unless it was told to reclaim the oldest one: a small board
- * whose peers vanish (a lost teardown over radio) would otherwise refuse everyone for good. */
+/* A full table gives up a link that was never used, so that silent peers cannot keep everyone out. */
 static void full_table(void) {
   net n;
   size_t i;
@@ -257,14 +258,145 @@ static void full_table(void) {
   for (i = 1; i < RNC_RESPONDER_LINKS; i++)
     CHECK(extra_link(&n) == RNC_OK);
   CHECK(rnc_responder_link_count(n.responder) == RNC_RESPONDER_LINKS);
-  CHECK(extra_link(&n) == RNC_NO_SPACE);
-  CHECK(rnc_responder_set_evict_oldest(n.responder, 1) == RNC_OK);
-  for (i = 0; i < 3; i++) {
+  for (i = 0; i < 3 * RNC_RESPONDER_LINKS; i++) {
     CHECK(extra_link(&n) == RNC_OK);
     CHECK(rnc_responder_link_count(n.responder) == RNC_RESPONDER_LINKS);
   }
   CHECK(rnc_responder_set_evict_oldest(NULL, 1) == RNC_INVALID);
   teardown(&n);
+}
+/* Several established client links, each with its request service, beside the one of net. */
+#define SWARM (RNC_RESPONDER_LINKS + 1u)
+typedef struct swarm {
+  net n;
+  rnc_link *link[SWARM];
+  rnc_service *service[SWARM];
+  uint8_t id[SWARM][16];
+  unsigned answers[SWARM];
+  int closed[SWARM];
+} swarm;
+static void swarm_step(swarm *w, unsigned steps) {
+  net *n = &w->n;
+  while (steps--) {
+    rnc_node_event e;
+    rnc_link_event le;
+    rnc_service_event se;
+    uint8_t value[4200];
+    size_t i, got;
+    n->now += 10;
+    CHECK(rnc_node_tick(n->client, UNIX, n->now) == RNC_OK && rnc_node_tick(n->server, UNIX, n->now) == RNC_OK &&
+          rnc_responder_tick(n->responder, UNIX, n->now) == RNC_OK);
+    for (i = 0; i < SWARM; i++) {
+      if (!w->link[i])
+        continue;
+      (void)rnc_link_tick(w->link[i], n->now);
+      while (rnc_link_poll(w->link[i], &le) == RNC_OK)
+        if (le.type == RNC_LINK_SEND)
+          CHECK(rnc_node_send(n->client, &le.packet, UNIX, n->now) == RNC_OK);
+        else {
+          w->closed[i] |= le.type == RNC_LINK_CLOSED;
+          (void)rnc_service_input(w->service[i], &le, n->now);
+        }
+      (void)rnc_service_pump(w->service[i], n->now);
+      while (rnc_service_poll(w->service[i], &se, value, sizeof(value), &got) == RNC_OK)
+        w->answers[i] += se.type == RNC_SERVICE_RESPONSE;
+    }
+    while (rnc_node_poll(n->client, &e) == RNC_OK)
+      if (e.type == RNC_NODE_SEND)
+        CHECK(rnc_node_input(n->server, 1, &e.packet, UNIX, n->now) == RNC_OK);
+      else if (e.type == RNC_NODE_LOCAL)
+        for (i = 0; i < SWARM; i++)
+          if (w->link[i] && !memcmp(w->id[i], e.packet.destination, 16))
+            (void)rnc_link_input(w->link[i], &e.packet, n->now);
+    while (rnc_node_poll(n->server, &e) == RNC_OK)
+      if (e.type == RNC_NODE_SEND)
+        CHECK(rnc_node_input(n->client, 1, &e.packet, UNIX, n->now) == RNC_OK);
+      else if (e.type == RNC_NODE_LOCAL)
+        (void)rnc_responder_input(n->responder, &e, UNIX, n->now);
+  }
+}
+static void swarm_open(swarm *w, size_t i) {
+  rnc_route route;
+  CHECK(rnc_node_lookup(w->n.client, w->n.destination, w->n.now, &route) == RNC_OK);
+  w->link[i] = rnc_link_new(rng, NULL);
+  CHECK(w->link[i] && rnc_link_open(w->link[i], &route.announce, w->n.now) == RNC_OK &&
+        rnc_link_address(w->link[i], w->id[i]) == RNC_OK &&
+        rnc_node_bind_link_on(w->n.client, w->id[i], 1) == RNC_OK);
+  w->service[i] = rnc_service_new(w->link[i], 4096, rng, NULL);
+  CHECK(w->service[i]);
+  swarm_step(w, 10);
+}
+static void swarm_ask(swarm *w, size_t i, const char *path) {
+  static const uint8_t value[] = {0xc3};
+  uint8_t id[16];
+  CHECK(rnc_service_request(w->service[i], path, value, 1, UNIX, w->n.now, 600000, id) == RNC_OK);
+  swarm_step(w, 10);
+}
+static void swarm_setup(swarm *w) {
+  size_t i;
+  memset(w, 0, sizeof(*w));
+  setup(&w->n);
+  CHECK(rnc_responder_drop_links(w->n.responder) == RNC_OK); /* the link of net is not wanted here */
+  for (i = 0; i < RNC_RESPONDER_LINKS; i++)
+    swarm_open(w, i);
+  CHECK(rnc_responder_link_count(w->n.responder) == RNC_RESPONDER_LINKS);
+}
+static void swarm_teardown(swarm *w) {
+  size_t i;
+  for (i = 0; i < SWARM; i++) {
+    rnc_service_free(w->service[i]);
+    rnc_link_free(w->link[i]);
+  }
+  teardown(&w->n);
+}
+/* A link that was used outlives every unused one, however old it is, and the one that goes is told. */
+static void full_keeps_used(void) {
+  swarm w;
+  size_t i;
+  swarm_setup(&w);
+  swarm_ask(&w, 0, "/echo");
+  CHECK(w.answers[0] == 1);
+  swarm_open(&w, RNC_RESPONDER_LINKS);
+  CHECK(rnc_link_is_active(w.link[RNC_RESPONDER_LINKS]));
+  CHECK(!w.closed[0] && w.closed[1]); /* the oldest of the unused */
+  for (i = 2; i < RNC_RESPONDER_LINKS; i++)
+    CHECK(!w.closed[i]);
+  for (i = 0; i < 4 * RNC_RESPONDER_LINKS; i++)
+    CHECK(extra_link(&w.n) == RNC_OK);
+  swarm_ask(&w, 0, "/echo");
+  CHECK(w.answers[0] == 2);
+  swarm_teardown(&w);
+}
+/* When all were used, the one idle longest goes. */
+static void full_least_recent(void) {
+  swarm w;
+  size_t i;
+  swarm_setup(&w);
+  for (i = 0; i < RNC_RESPONDER_LINKS; i++)
+    swarm_ask(&w, i, "/echo");
+  swarm_ask(&w, 0, "/echo");
+  swarm_open(&w, RNC_RESPONDER_LINKS);
+  CHECK(rnc_link_is_active(w.link[RNC_RESPONDER_LINKS]));
+  for (i = 0; i < RNC_RESPONDER_LINKS; i++)
+    CHECK(w.closed[i] == (i == 1));
+  swarm_teardown(&w);
+}
+/* A link with a request still to be answered is not given up; with no other left the new one is refused,
+ * unless the responder was told to reclaim the oldest whatever it does. */
+static void full_keeps_busy(void) {
+  swarm w;
+  size_t i;
+  swarm_setup(&w);
+  for (i = 0; i < RNC_RESPONDER_LINKS; i++)
+    swarm_ask(&w, i, "/quiet");
+  CHECK(extra_link(&w.n) == RNC_NO_SPACE);
+  CHECK(rnc_responder_link_count(w.n.responder) == RNC_RESPONDER_LINKS);
+  CHECK(rnc_responder_set_evict_oldest(w.n.responder, 1) == RNC_OK);
+  CHECK(extra_link(&w.n) == RNC_OK);
+  swarm_step(&w, 10);
+  for (i = 0; i < RNC_RESPONDER_LINKS; i++)
+    CHECK(w.closed[i] == (i == 0));
+  swarm_teardown(&w);
 }
 /* A link request refused for its missing stamp must not cost a live session its place (RNS 1.6 link request stamps). */
 static void enforced_keeps_sessions(void) {
@@ -354,6 +486,12 @@ int main(int argc, char **argv) {
     drop_links_frees_slots();
   else if (!strcmp(argv[1], "full_table"))
     full_table();
+  else if (!strcmp(argv[1], "full_keeps_used"))
+    full_keeps_used();
+  else if (!strcmp(argv[1], "full_least_recent"))
+    full_least_recent();
+  else if (!strcmp(argv[1], "full_keeps_busy"))
+    full_keeps_busy();
   else if (!strcmp(argv[1], "enforced_keeps_sessions"))
     enforced_keeps_sessions();
   else if (!strcmp(argv[1], "arguments"))

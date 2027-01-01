@@ -2,6 +2,8 @@
 #define RNC_INTERNAL_H
 #include <reticulum_c/rnc_link.h>
 #include <reticulum_c/rnc_log.h>
+#include <reticulum_c/rnc_resource.h>
+#include <reticulum_c/rnc_service.h>
 #include <stdio.h>
 #define RNC_LINK_IDLE 0
 #define RNC_LINK_WAIT_PROOF 1
@@ -69,6 +71,10 @@ rnc_result rnc_channel_receive(rnc_link *link, const rnc_packet *packet,
     const uint8_t *plain, size_t size);
 rnc_result rnc_channel_proof(rnc_link *link, const rnc_packet *packet);
 rnc_result rnc_channel_tick(rnc_link *link, uint64_t now_ms);
+/* Whether a transfer is under way, either direction. */
+int rnc_resource_active(const rnc_resource *resource);
+/* Whether a request on the link is arriving, waiting for its answer or being answered. */
+int rnc_service_busy(const rnc_service *service, uint64_t now_ms);
 /* Lower-case hex of a hash for log messages (n up to 16 bytes). */
 static inline const char *rnc_hex_label(const uint8_t *bytes, size_t n, char out[33]) {
     size_t i;

@@ -542,7 +542,8 @@ for the next one, Backspace works on text from the same read and removes a
 whole UTF-8 character, and a line of 4096 bytes is sent; stream data is sent
 uncompressed (compressed data from the reference is understood); the terminal
 attributes the initiator sends are not applied on the pty (the reference does
-not apply them either); the listener runs at most 4 sessions, announces only
+not apply them either); the listener runs at most 4 sessions (when
+all are taken, one that has not shown an allowed identity makes way for a new one) and announces only
 with `-b`, as the reference does. The reference's listener reports
 `waitpid() & 0xff`, which is 0 for any normal exit, so `-m` against a reference
 listener only mirrors signals.
@@ -1462,6 +1463,14 @@ short connections against a daemon) and `reticulum_node_process_status_options_r
   `blocked_ips` file beside the configuration file are refused. They appear in
   `blocked_ips` in the interface statistics. As in the reference,
   `TCPServerInterface` has neither.
+- Full tables. The reference has no fixed number of connections or links; here a full table makes room
+  instead of refusing everyone who comes later. Connections to a listener: one that has not sent a valid
+  packet is closed first, then one of an address that holds more connections than the newcomer's; a
+  program of this machine always gets a place. Links to a request destination (`rnx`, the git server, pages,
+  remote management) and to the `rncp` listener: one that was never used is closed first, then the one idle
+  longest; a link with a request or a transfer under way is kept. The peer is told that its link closed.
+- Egress control covers every TCP connection, shared-instance clients included, as in the reference: one that
+  stops reading has its packets dropped after about three seconds and is closed after twelve.
 - Not provided: the reference's SQLite storage (this implementation keeps its own
   state files), and its path table culling and sharding, which manage tables far
   larger than this node's fixed one.

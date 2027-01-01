@@ -7184,6 +7184,65 @@ static void line_mode_session(const char *sh, const char *connect, const char *i
   CHECK(reap(t.pid, &status) == t.pid && WIFEXITED(status) && !WEXITSTATUS(status));
   close(t.master);
 }
+/* Opens `count` links to a destination reached through a local port and goes away without a word, as a peer whose
+ * radio dropped out does, or one that means to take up every place. */
+static void silent_links(unsigned port, const char *hex, unsigned count) {
+  rnc_identity id;
+  rnc_node *node;
+  rnc_host *host;
+  rnc_host_config tcp = {0};
+  rnc_route route;
+  rnc_link *link[16] = {0};
+  uint8_t destination[16], address[16][16];
+  uint64_t now = 1000;
+  static unsigned seed = 99; /* goes on from call to call: the same requests again would be dropped as duplicates */
+  unsigned k, active = 0, byte;
+  for (k = 0; k < 16; ++k) {
+    CHECK(sscanf(hex + 2 * k, "%2x", &byte) == 1);
+    destination[k] = (uint8_t)byte;
+  }
+  CHECK(count <= 16 && rnc_identity_generate(&id, mgmt_rng, &seed) == RNC_OK);
+  node = rnc_node_new(&id, 0, mgmt_rng, &seed);
+  host = node ? rnc_host_new(node) : NULL;
+  tcp.kind = RNC_HOST_TCP_CONNECT;
+  tcp.address = "127.0.0.1";
+  tcp.port = (uint16_t)port;
+  CHECK(host && rnc_host_add(host, 1, &tcp) == RNC_OK);
+  while (active < count && now < 31000u) {
+    rnc_host_event he;
+    rnc_link_event le;
+    now += 10;
+    CHECK(rnc_host_step(host, 10, (uint64_t)time(NULL), now) == RNC_OK);
+    if (!link[0] && now % 500 == 0)
+      (void)rnc_node_request_path(node, destination, now);
+    if (!link[0] && rnc_node_lookup(node, destination, now, &route) == RNC_OK)
+      for (k = 0; k < count; ++k) {
+        link[k] = rnc_link_new(mgmt_rng, &seed);
+        CHECK(link[k] && rnc_link_open(link[k], &route.announce, now) == RNC_OK &&
+              rnc_link_address(link[k], address[k]) == RNC_OK &&
+              rnc_node_bind_link_on(node, address[k], route.interface_id) == RNC_OK);
+      }
+    while (rnc_host_poll(host, &he) == RNC_OK)
+      for (k = 0; k < count && link[0]; ++k)
+        if (he.type == RNC_HOST_NODE && he.node.type == RNC_NODE_LOCAL &&
+            !memcmp(he.node.packet.destination, address[k], 16))
+          (void)rnc_link_input(link[k], &he.node.packet, now);
+    for (active = k = 0; k < count && link[0]; ++k) {
+      (void)rnc_link_tick(link[k], now);
+      while (rnc_link_poll(link[k], &le) == RNC_OK)
+        if (le.type == RNC_LINK_SEND)
+          CHECK(rnc_node_send(node, &le.packet, (uint64_t)time(NULL), now) == RNC_OK);
+      active += rnc_link_is_active(link[k]) != 0;
+    }
+  }
+  CHECK(active == count);
+  for (k = 0; k < 10; ++k) /* what is still on its way goes out */
+    CHECK(rnc_host_step(host, 10, (uint64_t)time(NULL), now += 10) == RNC_OK);
+  for (k = 0; k < count; ++k)
+    rnc_link_free(link[k]);
+  rnc_host_free(host);
+  rnc_node_free(node);
+}
 static void sh_tools(const char *exe, const char *sh) {
   char dir[] = "/tmp/rnc-node-sh-XXXXXX", cfg[256], key[256], admin[256],
        idb[300], idc[300], idl[300], connect[64], hash_b[33], hash_c[33],
@@ -7301,6 +7360,24 @@ static void sh_tools(const char *exe, const char *sh) {
     /* and the listener is still serving */
     CHECK(sh_run(sh, connect, out, sizeof(out), "", idb, dest, "--", "echo",
                  "still-up", NULL) == 0 && strstr(out, "still-up"));
+  }
+  /* links that never identify themselves take up every session, and one that is running keeps its own */
+  {
+    typist t;
+    int status;
+    char *args[] = {(char *)sh, "--connect", connect, "--identity", idb, "-m", dest, "--", "sh", "-c",
+                    "echo BEGUN; read x; echo got-$x; exit 7", NULL};
+    typist_start(&t, sh, args);
+    CHECK(typist_watch(&t, "BEGUN", 60000));
+    silent_links(port, dest, 3);
+    CHECK(sh_run(sh, connect, out, sizeof(out), "", idb, "-w", "5", dest, "--", "echo", "let-in", NULL) == 0 &&
+          strstr(out, "let-in"));
+    silent_links(port, dest, 3); /* two of the first are still there */
+    type_when_raw(t.master);
+    typist_type(&t, "on\r");
+    CHECK(typist_watch(&t, "got-on", 20000));
+    CHECK(reap(t.pid, &status) == t.pid && WIFEXITED(status) && WEXITSTATUS(status) == 7);
+    close(t.master);
   }
   /* an unlisted identity is turned away and runs nothing */
   CHECK(sh_run(sh, connect, out, sizeof(out), "", idc, dest, "--", "echo",

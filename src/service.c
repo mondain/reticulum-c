@@ -1,3 +1,4 @@
+#include "internal.h"
 #include "service_msgpack.h"
 #include <float.h>
 #include <math.h>
@@ -185,6 +186,15 @@ rnc_service *rnc_service_new(rnc_link *link, size_t max_value, rnc_random_fn ran
         return NULL;
     }
     return s;
+}
+int rnc_service_busy(const rnc_service *s, uint64_t now) {
+    size_t i;
+    if (!s)
+        return 0;
+    for (i = 0; i < RNC_SERVICE_PENDING; i++)
+        if (s->incoming[i].used && now < s->incoming[i].deadline)
+            return 1;
+    return rnc_resource_active(s->tx) || rnc_resource_active(s->rx);
 }
 void rnc_service_free(rnc_service *s) {
     size_t i;

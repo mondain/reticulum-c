@@ -1,4 +1,5 @@
 #include "crypto_backend.h"
+#include "internal.h"
 #include <reticulum_c/rnc_link.h>
 #include <reticulum_c/rnc_responder.h>
 #include <stdlib.h>
@@ -31,6 +32,7 @@ typedef struct responder_slot {
   size_t destination;
   int release_pending;
   uint32_t serial; /* acceptance order, for reclaiming the oldest link */
+  uint64_t last_use; /* order of the last request a handler was called for, 0 when there was none */
 } responder_slot;
 struct rnc_responder {
   rnc_node *node;
@@ -43,6 +45,7 @@ struct rnc_responder {
   int busy;
   int evict_oldest;
   uint32_t serial;
+  uint64_t uses;
   uint64_t now;
   responder_slot *current;
   rnc_service_event current_event;
@@ -246,8 +249,35 @@ rnc_result rnc_responder_drop_links(rnc_responder *r) {
   }
   return RNC_OK;
 }
+/* The link that makes way in a full table: one that was never used, the oldest first, else the one whose last request
+ * is longest ago; never one with a request under way. With evict_oldest, failing that, the oldest whatever it does. */
+static responder_slot *slot_to_reclaim(rnc_responder *r, uint64_t now) {
+  responder_slot *s = NULL;
+  size_t i;
+  int any; /* second round: whatever they do, by age alone */
+  for (any = 0; !s && any <= (r->evict_oldest != 0); any++)
+    for (i = 0; i < RNC_RESPONDER_LINKS; i++) {
+      responder_slot *c = &r->slots[i];
+      if (!c->used || (r->busy && r->current == c) || c->release_pending ||
+          (!any && rnc_service_busy(c->service, now)))
+        continue;
+      if (!s || (!any && c->last_use < s->last_use) ||
+          ((any || c->last_use == s->last_use) && (int32_t)(c->serial - s->serial) < 0))
+        s = c;
+    }
+  return s;
+}
+/* Closes the link, so that its peer knows, and frees the slot. */
+static void slot_reclaim(rnc_responder *r, responder_slot *s, uint64_t unix_seconds, uint64_t now) {
+  rnc_link_event le;
+  (void)rnc_link_close(s->link, now);
+  while (rnc_link_poll(s->link, &le) == RNC_OK)
+    if (le.type == RNC_LINK_SEND)
+      (void)rnc_node_send(r->node, &le.packet, unix_seconds, now);
+  slot_release(r, s);
+}
 static rnc_result accept_link(rnc_responder *r, responder_destination *d,
-                              const rnc_node_event *event, uint64_t now) {
+                              const rnc_node_event *event, uint64_t unix_seconds, uint64_t now) {
   responder_slot *s = NULL;
   size_t i;
   rnc_result result;
@@ -260,19 +290,12 @@ static rnc_result accept_link(rnc_responder *r, responder_destination *d,
       s = &r->slots[i];
       break;
     }
-  if (!s && r->evict_oldest) {
-    for (i = 0; i < RNC_RESPONDER_LINKS; i++) {
-      responder_slot *c = &r->slots[i];
-      if (c->used && !(r->busy && r->current == c) && !c->release_pending &&
-          (!s || (int32_t)(c->serial - s->serial) < 0))
-        s = c;
-    }
-    if (s) {
-      slot_release(r, s);
-    }
+  if (!s) {
+    s = slot_to_reclaim(r, now);
+    if (!s)
+      return RNC_NO_SPACE;
+    slot_reclaim(r, s, unix_seconds, now);
   }
-  if (!s)
-    return RNC_NO_SPACE;
   memset(s, 0, sizeof(*s));
   s->link = rnc_link_new(r->random, r->random_context);
   s->service = s->link ? rnc_service_new(s->link, r->max_value, r->random,
@@ -319,7 +342,6 @@ rnc_result rnc_responder_input(rnc_responder *r, const rnc_node_event *event,
   const rnc_packet *p;
   size_t i;
   rnc_result result;
-  (void)unix_seconds;
   if (!r || !event)
     return RNC_INVALID;
   if (now_ms > r->now)
@@ -329,7 +351,7 @@ rnc_result rnc_responder_input(rnc_responder *r, const rnc_node_event *event,
   p = &event->packet;
   if ((p->flags & 3u) == RNC_LINKREQUEST) {
     responder_destination *d = find_destination(r, p->destination);
-    return d ? accept_link(r, d, event, now_ms) : RNC_AGAIN;
+    return d ? accept_link(r, d, event, unix_seconds, now_ms) : RNC_AGAIN;
   }
   for (i = 0; i < RNC_RESPONDER_LINKS; i++)
     if (r->slots[i].used && !memcmp(r->slots[i].id, p->destination, 16)) {
@@ -357,6 +379,7 @@ static void run_requests(rnc_responder *r, responder_slot *s, uint64_t now) {
         rnc_responder_file file = {r->file_data, r->file_data ? r->max_value : 0, 0,
                                    r->file_meta, r->file_meta ? RNC_RESPONDER_METADATA_MAX : 0, 0};
         const uint8_t *who = event.identified ? event.identity_hash : NULL;
+        s->last_use = ++r->uses;
         r->busy = 1;
         r->current = s;
         r->current_event = event;
