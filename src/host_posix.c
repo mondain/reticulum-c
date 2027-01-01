@@ -493,8 +493,9 @@ typedef struct host_interface {
    * ic_hold_until; egress control: what had been sent at the last look, when something last drained, and the
    * run of looks without progress */
   uint64_t ic_packets, ic_bytes, ic_hold_until, ec_sent_prev, ec_last_drain;
-  unsigned ec_zero_ticks;
+  unsigned ec_zero_ticks, ec_held; /* ec_held: how much it has lately held up the node, in tenths of a millisecond */
   int ic_gated, ec_stalled, ec_blocked; /* ec_blocked: the socket took nothing at the last try */
+  int ec_slow;                          /* it used up its allowance for that, see egress_allowance */
 } host_interface;
 struct rnc_host {
   rnc_node *node;
@@ -1758,19 +1759,30 @@ rnc_host *rnc_host_new(rnc_node *node) {
  * Egress, for every TCP connection, shared-instance clients and the ones made by this host too, as in the reference:
  * every second, a peer whose queue holds frames but whose sent count has not moved for three looks (with
  * the queue at three quarters or more) is stalled, and its packets are dropped instead of holding up the whole
- * node; one that sends nothing for 12 seconds is dropped as a connection. */
+ * node; one that sends nothing for 12 seconds is dropped as a connection.
+ * The node waits for a connection whose queue and socket are both full, so that a burst is not lost. The reference
+ * never waits, it has 4 MB of queue for each. So the wait has an allowance, a quarter of a second and after that a
+ * tenth of the time; with it used up, packets for the connection are dropped until half its queue is sent. A peer
+ * that reads slowly loses packets, and does not slow the others down. This goes for I2P streams too, which are not
+ * closed for it: a tunnel may take a while, and has its own watchdog. */
 #define IC_INTERVAL_MS 250u
 #define IC_HOLD_FACTOR 1.5
 #define IC_HEADROOM 32u
 #define EC_INTERVAL_MS 1000u
 #define EC_STALL_TICKS 3u
 #define EC_DEAD_TIME_MS 12000u
+#define EC_HOLD_MS 250u
+#define EC_HOLD_STEP_MS 50u /* the most one step counts for: the application may have been away */
 static int dp_peer(const host_interface *f) {
   return f->used && f->accepted && f->status.kind == RNC_HOST_TCP_CONNECT && !f->status.local && !f->sam_role &&
          f->node_added;
 }
 static int ec_peer(const host_interface *f) {
   return f->used && f->status.kind == RNC_HOST_TCP_CONNECT && !f->sam_role && f->node_added && !f->connecting;
+}
+static int ec_waited_for(const host_interface *f) {
+  return f->used && f->status.kind == RNC_HOST_TCP_CONNECT && (!f->sam_role || f->sam_streamed) && f->node_added &&
+         !f->connecting;
 }
 static size_t wm_high(void) { return RNC_NODE_EVENTS * 90u / 100u < 4u ? 4u : RNC_NODE_EVENTS * 90u / 100u; }
 static size_t wm_mid(void) { return RNC_NODE_EVENTS * 68u / 100u < 2u ? 2u : RNC_NODE_EVENTS * 68u / 100u; }
@@ -1851,7 +1863,8 @@ static void egress_control(rnc_host *h) {
     if (!f->queue_count) {
       f->ec_zero_ticks = 0;
       f->ec_last_drain = h->now;
-      f->ec_stalled = f->status.tx_stalled = 0;
+      f->ec_stalled = 0;
+      f->status.tx_stalled = f->ec_slow;
       continue;
     }
     if (!f->ec_last_drain || !f->ec_blocked) /* waiting for its bit rate is no fault of the peer */
@@ -1865,20 +1878,42 @@ static void egress_control(rnc_host *h) {
     if (drained) {
       /* it moves: stalled if emptying the queue at this rate would take over ten seconds with the queue above the
        * middle mark, and free again below five (the reference's hysteresis) */
-      double eta = (double)f->queue_count * 1000.0 / ((double)drained * 1000.0 / (double)EC_INTERVAL_MS);
+      double eta = (double)f->queue_count / ((double)drained * 1000.0 / (double)EC_INTERVAL_MS); /* seconds */
       f->ec_last_drain = h->now;
       f->ec_zero_ticks = 0;
-      if (f->queue_count * 4u >= RNC_HOST_QUEUE_FRAMES * 3u && eta > 10.0 * 1000.0 / 1000.0)
-        f->ec_stalled = f->status.tx_stalled = 1;
+      if (f->queue_count * 4u >= RNC_HOST_QUEUE_FRAMES * 3u && eta > 10.0)
+        f->ec_stalled = 1;
       else if (eta < 5.0 || f->queue_count * 4u < RNC_HOST_QUEUE_FRAMES * 3u)
-        f->ec_stalled = f->status.tx_stalled = 0;
+        f->ec_stalled = 0;
     } else if (f->queue_count * 4u >= RNC_HOST_QUEUE_FRAMES * 3u) {
       if (++f->ec_zero_ticks >= EC_STALL_TICKS && !f->ec_stalled) {
         rnc_logf(RNC_LOG_DEBUG, "host", "no egress drain progress on %s, gating outbound", f->status.name);
-        f->ec_stalled = f->status.tx_stalled = 1;
+        f->ec_stalled = 1;
       }
     } else
       f->ec_zero_ticks = 0;
+    f->status.tx_stalled = f->ec_stalled || f->ec_slow;
+  }
+}
+/* at the end of every step, `elapsed` ms after the last one */
+static void egress_allowance(rnc_host *h, uint64_t elapsed) {
+  unsigned ms = elapsed > EC_HOLD_STEP_MS ? EC_HOLD_STEP_MS : (unsigned)elapsed;
+  size_t i;
+  for (i = 0; i < RNC_HOST_SLOTS; ++i) {
+    host_interface *f = &h->interfaces[i];
+    if (!f->used)
+      continue;
+    if (ec_waited_for(f) && f->ec_blocked && h->held && h->held_event.type == RNC_NODE_SEND &&
+        h->held_event.interface_id == f->status.interface_id)
+      f->ec_held += ms * 10u;
+    else
+      f->ec_held -= f->ec_held < ms ? f->ec_held : ms;
+    if (!f->ec_slow && f->ec_held >= EC_HOLD_MS * 10u) {
+      rnc_logf(RNC_LOG_DEBUG, "host", "%s takes data too slowly, dropping what it has no room for", f->status.name);
+      f->ec_slow = 1;
+    } else if (f->ec_slow && f->queue_count * 2u <= RNC_HOST_QUEUE_FRAMES)
+      f->ec_slow = 0;
+    f->status.tx_stalled = f->ec_stalled || f->ec_slow;
   }
 }
 /* Radio off, then "the host leaves", as the reference does when it exits. A radio left on keeps receiving, and applies
@@ -2461,7 +2496,8 @@ static rnc_result queue_packet(host_interface *f, const rnc_packet *p) {
   rnc_result r;
   host_frame *q;
   if (f->queue_count == RNC_HOST_QUEUE_FRAMES)
-    return f->ec_stalled ? RNC_NO_SPACE : RNC_AGAIN; /* a peer that has stopped taking data must not hold up the node */
+    /* a peer that has stopped taking data, or takes it slowly, must not hold up the node */
+    return f->ec_stalled || f->ec_slow ? RNC_NO_SPACE : RNC_AGAIN;
   r = rnc_packet_encode(p, raw, sizeof(raw), &n);
   if (r != RNC_OK)
     return r;
@@ -4130,7 +4166,8 @@ static rnc_result flush_interface(rnc_host *h, host_interface *f) {
         ((uint64_t)q->size * 8000u + f->bitrate - 1u) / f->bitrate;
     if (!duration)
       duration = 1;
-    f->next_tx = h->now + duration;
+    /* the rate of an I2P stream is a guess, good for spacing announces as in the reference, not for holding up data */
+    f->next_tx = h->now + (f->sam_streamed ? 0u : duration);
     if (q->announce)
       f->next_announce = h->now + duration * 50u;
     if (q->beacon) {
@@ -4180,12 +4217,14 @@ rnc_result rnc_host_step(rnc_host *h, int timeout, uint64_t unix_seconds,
   host_interface *owners[RNC_HOST_SLOTS * 3u];
   unsigned kinds[RNC_HOST_SLOTS * 3u];
   uint32_t ids[RNC_HOST_SLOTS * 3u]; /* accepting a connection may give the slot and descriptor of another to it */
+  uint64_t elapsed;
   size_t i, count = 0;
   rnc_result r;
   int rc;
   host_interface *parent;
   if (!h || timeout < 0 || timeout > 1000 || (h->has_time && now < h->now))
     return RNC_INVALID;
+  elapsed = now - h->now;
   h->now = now;
   h->has_time = 1;
   r = pump_node(h);
@@ -4524,7 +4563,9 @@ rnc_result rnc_host_step(rnc_host *h, int timeout, uint64_t unix_seconds,
   r = rnc_node_tick(h->node, unix_seconds, now);
   if (r != RNC_OK && r != RNC_AGAIN)
     return r;
-  return pump_node(h);
+  r = pump_node(h);
+  egress_allowance(h, elapsed);
+  return r;
 }
 static uint64_t await_now_ms(void) {
   struct timespec t;

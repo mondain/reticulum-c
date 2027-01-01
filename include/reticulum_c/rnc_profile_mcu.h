@@ -98,6 +98,9 @@
 #ifndef RNC_NODE_HASHES
 #define RNC_NODE_HASHES 64u
 #endif
+#ifndef RNC_NODE_DELIVERED
+#define RNC_NODE_DELIVERED 64u
+#endif
 #ifndef RNC_NODE_REVERSE
 #define RNC_NODE_REVERSE 8u
 #endif

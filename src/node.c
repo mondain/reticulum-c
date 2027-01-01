@@ -14,6 +14,9 @@
 #ifndef RNC_NODE_HASHES
 #define RNC_NODE_HASHES 256u
 #endif
+#ifndef RNC_NODE_DELIVERED
+#define RNC_NODE_DELIVERED 1024u
+#endif
 #ifndef RNC_NODE_REVERSE
 #define RNC_NODE_REVERSE 128u
 #endif
@@ -207,6 +210,8 @@ struct rnc_node {
   node_link links[RNC_NODE_LINKS];
   node_hash hashes[RNC_NODE_HASHES];
   size_t next_hash;
+  uint8_t delivered[RNC_NODE_DELIVERED][16]; /* hashes of the packets delivered here, see delivered_before */
+  size_t next_delivered;
   node_reverse reverse[RNC_NODE_REVERSE];
   node_request requests[RNC_NODE_REQUESTS];
   node_receipt receipts[RNC_NODE_RECEIPTS];
@@ -431,6 +436,17 @@ static void remember(rnc_node *n, const uint8_t hash[32], uint64_t now) {
   node_hash *h = &n->hashes[n->next_hash++ % RNC_NODE_HASHES];
   memcpy(h->hash, hash, 32);
   h->expiry = after(now, PACKET_LIFETIME);
+}
+/* Whether a packet for a destination of this node has been delivered before; if not, it is remembered. Anyone can send
+ * a captured packet again. Apart from the hashes above, so that passing traffic does not push these out, and without
+ * a time limit, as in the reference; the number is limited, there to a million and here to RNC_NODE_DELIVERED. */
+static int delivered_before(rnc_node *n, const uint8_t hash[32]) {
+  size_t i;
+  for (i = 0; i < RNC_NODE_DELIVERED; i++)
+    if (!memcmp(n->delivered[i], hash, 16))
+      return 1;
+  memcpy(n->delivered[n->next_delivered++ % RNC_NODE_DELIVERED], hash, 16);
+  return 0;
 }
 /* Full tables. The reference's tables have no fixed size, these do, and a packet that finds one full must not be
  * refused: the host holds a refused packet and stops reading its interface, so a neighbour that fills a table would
@@ -759,6 +775,9 @@ rnc_result rnc_node_remove_interface(rnc_node *n, uint32_t id) {
   for (i = 0; i < RNC_NODE_QUEUE; i++)
     if (n->queued[i].iface == id)
       n->queued[i].used = 0;
+  for (i = 0; i < RNC_NODE_HELD; i++)
+    if (n->held[i].iface == id)
+      n->held[i].used = 0;
   /* Already-polled SEND events belong to the host; unpolled events are
    * filtered. */
   for (i = 0; i < n->count; i++) {
@@ -3006,6 +3025,16 @@ rnc_result rnc_node_input(rnc_node *n, uint32_t ingress,
   } else if (destination_find(n, p.destination) &&
              destination_find(n, p.destination)->type == (int)destination) {
     node_destination *d = destination_find(n, p.destination);
+    if (destination == RNC_SINGLE) {
+      r = rnc_packet_hash(&p, hash);
+      if (r != RNC_OK)
+        return r;
+      if (delivered_before(n, hash)) {
+        n->input_class = RNC_INPUT_FILTERED;
+        n->now = now;
+        return RNC_OK;
+      }
+    }
     if (!(type == RNC_LINKREQUEST && d->no_links))
       emit(n, RNC_NODE_LOCAL, ingress, &p);
     r = RNC_OK;
@@ -3122,7 +3151,7 @@ rnc_result rnc_node_tick(rnc_node *n, uint64_t unix_seconds, uint64_t now) {
     uint64_t wait;
     int again;
     /* an INTERNAL interface is outside the announce cap in the reference, so it drains its
-     * whole due queue at once; the others send one announce per interval */
+     * whole due queue at once, as far as there is room for the events; the others send one announce per interval */
     do {
       again = 0;
       best = RNC_NODE_QUEUE;
@@ -3160,7 +3189,7 @@ rnc_result rnc_node_tick(rnc_node *n, uint64_t unix_seconds, uint64_t now) {
       emit(n, RNC_NODE_SEND, iface->id, &n->queued[best].packet);
       n->queued[best].used = 0;
       iface->announce_after = after(now, wait);
-    } while (again);
+    } while (again && room(n, 1));
   }
   n->now = now;
   return RNC_OK;

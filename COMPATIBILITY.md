@@ -1501,7 +1501,15 @@ short connections against a daemon) and `reticulum_node_process_status_options_r
   (see "Path table pressure") is dropped, and so is a path request whose answer finds the announce queue full
   of announces that are no farther away.
 - Egress control covers every TCP connection, shared-instance clients included, as in the reference: one that
-  stops reading has its packets dropped after about three seconds and is closed after twelve.
+  stops reading is closed after twelve seconds. The reference gives each connection 4 MB of queue and never waits
+  for it. Here the queue is 32 packets, and the node waits for a full one so that a burst is not lost, for a
+  quarter of a second and after that a tenth of the time. With that used up, packets for the connection are
+  dropped until half its queue is sent. I2P streams have the same limit but are not closed for it. The rate
+  guessed for I2P (256 kbit/s) spaces out announces only, as in the reference; data used to be held to it too.
+- Repeated packets. A packet or link request for a single destination of this node is delivered, and proved,
+  once. The reference remembers up to a million packets and keeps them over a restart; here it is the last 1024
+  delivered (64 on the boards), and a restart forgets them. Packets for a group are not filtered, as in the
+  reference, so an application that must not act twice on one has to check that itself.
 - Not provided: the reference's SQLite storage (this implementation keeps its own
   state files), and its path table culling and sharding, which manage tables far
   larger than this node's fixed one.

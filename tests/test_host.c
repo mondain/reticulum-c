@@ -383,10 +383,9 @@ static void egress_control_test(void) {
   CHECK(received >= before + 50u * 400u);                                                  /* the other kept receiving */
   CHECK(rnc_host_get_status(b.host, bp_peer(1), &hs) == RNC_OK && !hs.tx_stalled && hs.dropped_packets == 0);
   /* twelve seconds without a byte drained and the connection is dropped, the healthy one untouched */
-  for (i = 0; i < 400 && rnc_host_get_status(b.host, bp_peer(0), &ss) == RNC_OK; ++i) {
-    bp_step(&b, 100);
-    bp_drain_events(&b);
-  }
+  /* there is more to send all along: its socket may still take some */
+  for (i = 0; i < 2000 && rnc_host_get_status(b.host, bp_peer(0), &ss) == RNC_OK; ++i)
+    bp_flood(&b, healthy, &received, 10, 10);
   CHECK(rnc_host_get_status(b.host, bp_peer(0), &ss) != RNC_OK);
   CHECK(rnc_host_get_status(b.host, bp_peer(1), &hs) == RNC_OK && hs.online);
   close(stuck);
@@ -530,6 +529,7 @@ static void full_tables_test(void) {
   unsigned i;
   rnc_packet far, p = {0}, late[2];
   rnc_route route;
+  rnc_host_status st;
   bp_setup(&b);
   peer = bp_connect(&b, 0);
   other = bp_connect(&b, 0);
@@ -545,7 +545,9 @@ static void full_tables_test(void) {
     memcpy(p.data, &i, 4);
     bp_send_packet(peer, &p);
   }
-  bp_settle(&b);
+  for (i = 0; i < 4; ++i) /* one packet goes out a step, and none is lost */
+    bp_settle(&b);
+  CHECK(rnc_host_get_status(b.host, bp_peer(1), &st) == RNC_OK && st.tx_packets >= 300 && !st.dropped_packets);
   for (i = 0; i < 2; ++i) {
     late[i] = bp_announce(&b);
     bp_send_packet(i ? other : peer, &late[i]);
@@ -585,6 +587,29 @@ static void local_place_test(void) {
   bp_free(&b);
   puts("host local place tests passed");
 }
+/* a server with a small receive window that this host connects to; its side of the connection */
+static int bp_outgoing(bp *b, uint32_t id, int *listener) {
+  struct sockaddr_in a = {0};
+  socklen_t size = sizeof(a);
+  int small = 2048, fd;
+  unsigned i;
+  rnc_host_config cfg = {0};
+  *listener = socket(AF_INET, SOCK_STREAM, 0);
+  a.sin_family = AF_INET;
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  CHECK(*listener >= 0 && !setsockopt(*listener, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small)) &&
+        !bind(*listener, (struct sockaddr *)&a, sizeof(a)) && !listen(*listener, 4) &&
+        !getsockname(*listener, (struct sockaddr *)&a, &size));
+  cfg.kind = RNC_HOST_TCP_CONNECT;
+  cfg.address = "127.0.0.1";
+  cfg.port = ntohs(a.sin_port);
+  CHECK(rnc_host_add(b->host, id, &cfg) == RNC_OK);
+  fd = accept(*listener, NULL, NULL);
+  CHECK(fd >= 0);
+  for (i = 0; i < 5; ++i)
+    bp_step(b, 10);
+  return fd;
+}
 /* a local client, or a server this host connected to, that stops reading holds the node up no longer than a peer
  * that connected to it does (egress_control) */
 static void stuck_stream_test(int outgoing) {
@@ -596,24 +621,7 @@ static void stuck_stream_test(int outgoing) {
   rnc_host_status ss, hs;
   bp_setup(&b);
   if (outgoing) {
-    struct sockaddr_in a = {0};
-    socklen_t size = sizeof(a);
-    int small = 2048;
-    rnc_host_config cfg = {0};
-    lfd = socket(AF_INET, SOCK_STREAM, 0);
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    CHECK(lfd >= 0 && !setsockopt(lfd, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small)) &&
-          !bind(lfd, (struct sockaddr *)&a, sizeof(a)) && !listen(lfd, 4) &&
-          !getsockname(lfd, (struct sockaddr *)&a, &size));
-    cfg.kind = RNC_HOST_TCP_CONNECT;
-    cfg.address = "127.0.0.1";
-    cfg.port = ntohs(a.sin_port);
-    CHECK(rnc_host_add(b.host, 2, &cfg) == RNC_OK);
-    stuck = accept(lfd, NULL, NULL);
-    CHECK(stuck >= 0);
-    for (i = 0; i < 5; ++i)
-      bp_step(&b, 10);
+    stuck = bp_outgoing(&b, 2, &lfd);
     id = 2;
   } else {
     stuck = bp_connect_from(&b, bp_listen(&b, 2, 1), 0);
@@ -626,11 +634,10 @@ static void stuck_stream_test(int outgoing) {
   before = received;
   bp_flood(&b, healthy, &received, 100, 5);
   CHECK(received >= before + 50u * 400u); /* the other kept receiving */
-  for (i = 0; i < 200 && rnc_host_get_status(b.host, id, &ss) == RNC_OK && ss.online; ++i) {
-    bp_step(&b, 100);
-    bp_drain_events(&b);
-  }
-  CHECK(i < 200); /* dropped; the connection this host made is made again later */
+  /* there is more to send all along: its socket may still take some */
+  for (i = 0; i < 2000 && rnc_host_get_status(b.host, id, &ss) == RNC_OK && ss.online; ++i)
+    bp_flood(&b, healthy, &received, 10, 10);
+  CHECK(i < 2000); /* dropped; the connection this host made is made again later */
   CHECK((rnc_host_get_status(b.host, id, &ss) == RNC_OK) == outgoing);
   CHECK(rnc_host_get_status(b.host, bp_peer(outgoing ? 0 : 1), &hs) == RNC_OK && hs.online);
   close(stuck);
@@ -639,6 +646,55 @@ static void stuck_stream_test(int outgoing) {
     close(lfd);
   bp_free(&b);
   puts("host stuck stream tests passed");
+}
+/* A peer that does read, but slowly, loses what it cannot take; it does not bring the others down to its own rate. */
+static void slow_reader_test(int outgoing) {
+  bp b;
+  int slow, healthy, lfd = -1;
+  uint32_t id;
+  unsigned i;
+  uint64_t received = 0, taken = 0, before;
+  rnc_host_status ss, hs;
+  char buf[437];
+  bp_setup(&b);
+  if (outgoing) {
+    slow = bp_outgoing(&b, 2, &lfd);
+    id = 2;
+  } else {
+    slow = bp_connect(&b, 2048);
+    id = bp_peer(0);
+  }
+  CHECK(!fcntl(slow, F_SETFL, fcntl(slow, F_GETFL) | O_NONBLOCK));
+  healthy = bp_connect(&b, 0);
+  /* until its queue is full for the first time */
+  for (i = 0; i < 60 && !(rnc_host_get_status(b.host, id, &ss) == RNC_OK && ss.queued_frames == RNC_HOST_QUEUE_FRAMES); ++i)
+    bp_flood(&b, healthy, &received, 500, 2);
+  CHECK(ss.queued_frames == RNC_HOST_QUEUE_FRAMES);
+  /* 10 s of 500 packets a second, of which the slow one reads 50 a second */
+  before = received;
+  for (i = 0; i < 500; ++i) {
+    ssize_t got = read(slow, buf, sizeof(buf));
+    taken += got > 0 ? (uint64_t)got : 0;
+    bp_flood(&b, healthy, &received, 10, 2);
+  }
+  CHECK(received - before >= 4000u * 400u); /* four in five at the least */
+  CHECK(taken > 300u * 400u);
+  CHECK(rnc_host_get_status(b.host, id, &ss) == RNC_OK && ss.online && ss.dropped_packets > 0 && ss.tx_stalled);
+  CHECK(rnc_host_get_status(b.host, bp_peer(outgoing ? 0 : 1), &hs) == RNC_OK && hs.online && hs.dropped_packets == 0);
+  /* it catches up, and is sent everything again */
+  for (i = 0; i < 200; ++i) {
+    char big[65536];
+    while (read(slow, big, sizeof(big)) > 0) {
+    }
+    bp_step(&b, 10);
+  }
+  CHECK(rnc_host_get_status(b.host, id, &ss) == RNC_OK && ss.online && !ss.tx_stalled && !ss.queued_frames);
+  close(slow);
+  close(healthy);
+  if (lfd >= 0)
+    close(lfd);
+  bp_free(&b);
+  puts("host slow reader tests passed");
 }
 static void network(void) {
   unsigned ar = 0, br = 90;
@@ -2708,6 +2764,10 @@ int main(int argc, char **argv) {
     local_place_test();
   else if (!strcmp(argv[1], "stuck_local"))
     stuck_stream_test(0);
+  else if (!strcmp(argv[1], "slow_reader"))
+    slow_reader_test(0);
+  else if (!strcmp(argv[1], "slow_outgoing"))
+    slow_reader_test(1);
   else if (!strcmp(argv[1], "stuck_outgoing"))
     stuck_stream_test(1);
   else if (!strcmp(argv[1], "full_tables"))

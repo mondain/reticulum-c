@@ -1445,10 +1445,153 @@ static void full_queue(void) {
   rnc_node_free(n);
   rnc_identity_clear(&self);
 }
+/* A captured packet sent again is delivered and proved once, whatever else the node has relayed or how much time has
+ * passed; link requests too. Packets for a group are not filtered, as in the reference. */
+static void take(rnc_node *n, const rnc_packet *p, uint64_t now, unsigned *delivered, unsigned *proofs) {
+  rnc_node_event e;
+  *delivered = *proofs = 0;
+  CHECK(rnc_node_input(n, 1, p, 1000, now) == RNC_OK);
+  while (rnc_node_poll(n, &e) == RNC_OK) {
+    *delivered += e.type == RNC_NODE_LOCAL;
+    *proofs += e.type == RNC_NODE_SEND;
+  }
+}
+static void replayed_data(void) {
+  rnc_identity self = identity(), far = identity();
+  rnc_node *n = rnc_node_new(&self, 1, rng, NULL);
+  rnc_packet p = {0}, request = {0}, group = {0}, relayed = {0}, a;
+  uint8_t address[16], group_address[16];
+  unsigned i, delivered, proofs;
+  CHECK(n && rnc_node_add_interface(n, 1, 1000000) == RNC_OK && rnc_node_add_interface(n, 2, 1000000) == RNC_OK);
+  CHECK(rnc_node_add_destination(n, &self, "replay.test", NULL, 0, address) == RNC_OK);
+  CHECK(rnc_node_set_proof_strategy(n, address, RNC_PROVE_ALL) == RNC_OK);
+  memcpy(p.destination, address, 16);
+  p.data_size = 4;
+  take(n, &p, 1000, &delivered, &proofs);
+  CHECK(delivered == 1 && proofs == 1);
+  take(n, &p, 1001, &delivered, &proofs);
+  CHECK(delivered == 0 && proofs == 0 && (rnc_node_input_class(n) & RNC_INPUT_FILTERED));
+  p.hops = 3; /* the hop count is no part of what makes a packet the same */
+  take(n, &p, 1002, &delivered, &proofs);
+  CHECK(delivered == 0 && proofs == 0);
+  p.data[0] = 1;
+  take(n, &p, 1003, &delivered, &proofs);
+  CHECK(delivered == 1 && proofs == 1);
+  request.flags = RNC_LINKREQUEST;
+  memcpy(request.destination, address, 16);
+  request.data_size = 64;
+  take(n, &request, 1004, &delivered, &proofs);
+  CHECK(delivered == 1);
+  take(n, &request, 1005, &delivered, &proofs);
+  CHECK(delivered == 0);
+  CHECK(rnc_node_add_destination_ex(n, &self, RNC_GROUP, "replay.group", NULL, 0, group_address) == RNC_OK);
+  group.flags = RNC_GROUP << 2;
+  memcpy(group.destination, group_address, 16);
+  group.data_size = 4;
+  for (i = 0; i < 2; i++) {
+    take(n, &group, 1006 + i, &delivered, &proofs);
+    CHECK(delivered == 1);
+  }
+  /* passing traffic does not make the node forget what it delivered, and neither does an hour */
+  CHECK(rnc_announce_create(&far, "replay.far", NULL, 0, 1000, rng, NULL, &a) == RNC_OK);
+  CHECK(rnc_node_input(n, 2, &a, 1000, 1010) == RNC_OK);
+  discard(n);
+  relayed.flags = 0x40;
+  memcpy(relayed.destination, a.destination, 16);
+  memcpy(relayed.transport_id, self.hash, 16);
+  relayed.data_size = 4;
+  for (i = 0; i < 1000; i++) {
+    memcpy(relayed.data, &i, 4);
+    take(n, &relayed, 1011 + i, &delivered, &proofs);
+    CHECK(delivered == 0 && proofs == 1); /* passed on */
+  }
+  take(n, &p, 1011 + i, &delivered, &proofs);
+  CHECK(delivered == 0 && proofs == 0);
+  take(n, &p, 3600000, &delivered, &proofs);
+  CHECK(delivered == 0 && proofs == 0);
+  rnc_node_free(n);
+}
+/* The announces held for an interface go with it: interfaces that come and go do not use up the places. */
+static void held_removed(void) {
+  rnc_identity self = identity();
+  rnc_node *n = rnc_node_new(&self, 0, rng, NULL);
+  rnc_node_ingress_state state;
+  size_t first = 0;
+  unsigned round, i;
+  CHECK(n);
+  for (round = 0; round < 3; round++) {
+    uint32_t id = round == 2 ? 100 : 100 + round; /* the last one has the number of the first */
+    CHECK(rnc_node_add_interface(n, id, 1000000) == RNC_OK);
+    CHECK(rnc_node_interface_ingress(n, id, &state) == RNC_OK && state.held_announces == 0);
+    for (i = 0; i < 400; i++) {
+      rnc_identity src = identity();
+      rnc_packet a;
+      CHECK(rnc_announce_create(&src, "held.test", NULL, 0, 1000, rng, NULL, &a) == RNC_OK);
+      CHECK(rnc_node_input(n, id, &a, 1000, 1000 + round * 10000u + i) == RNC_OK);
+      discard(n);
+    }
+    CHECK(rnc_node_interface_ingress(n, id, &state) == RNC_OK);
+    if (!round)
+      first = state.held_announces;
+    CHECK(first > 0 && state.held_announces == first);
+    CHECK(rnc_node_remove_interface(n, id) == RNC_OK);
+  }
+  rnc_node_free(n);
+}
+/* An INTERNAL interface sends all its due announces at once, but no more than there is room for: other events waiting
+ * for the host are not overwritten, and the rest of the announces follow. 32 receipts and 32 announces are one event
+ * too many, with the announce that the other interface sends. */
+static void internal_full_events(void) {
+  rnc_identity self = identity();
+  rnc_node *n = rnc_node_new(&self, 1, rng, NULL);
+  rnc_interface_policy policy = {0};
+  rnc_node_event e;
+  uint8_t destinations[32][16];
+  unsigned i, receipts = 0, events = 0, round;
+  unsigned char passed_on[32] = {0};
+  CHECK(n && rnc_node_add_interface(n, 1, 1000000) == RNC_OK && rnc_node_add_interface(n, 2, 1000000) == RNC_OK);
+  policy.ingress.disabled = 1;
+  CHECK(rnc_node_interface_policy(n, 1, &policy) == RNC_OK);
+  policy.mode = RNC_MODE_INTERNAL;
+  CHECK(rnc_node_interface_policy(n, 2, &policy) == RNC_OK);
+  for (i = 0; i < 32; i++) {
+    rnc_identity src = identity();
+    rnc_packet a, data = {0};
+    uint8_t hash[32];
+    CHECK(rnc_announce_create(&src, "internal.test", NULL, 0, 1000, rng, NULL, &a) == RNC_OK);
+    memcpy(destinations[i], a.destination, 16);
+    CHECK(rnc_node_input(n, 1, &a, 1000, 10 + i) == RNC_OK);
+    discard(n);
+    memcpy(data.destination, a.destination, 16);
+    data.data_size = 4;
+    CHECK(rnc_node_send_tracked(n, &data, 1000, 1000, 10 + i, hash) == RNC_OK);
+    discard(n);
+  }
+  for (round = 0; round < 3; round++) {
+    CHECK(rnc_node_tick(n, 1000, 100000 + round) == RNC_OK);
+    for (events = 0; rnc_node_poll(n, &e) == RNC_OK; events++) {
+      receipts += e.type == RNC_NODE_RECEIPT;
+      for (i = 0; i < 32; i++)
+        if (e.type == RNC_NODE_SEND && e.interface_id == 2 && !memcmp(e.packet.destination, destinations[i], 16))
+          passed_on[i] = 1;
+    }
+    CHECK(events <= RNC_NODE_EVENTS);
+  }
+  CHECK(receipts == RNC_NODE_RECEIPTS);
+  for (i = 0; i < 32; i++)
+    CHECK(passed_on[i]);
+  rnc_node_free(n);
+}
 int main(int argc, char **argv) {
   CHECK(argc == 2);
   if (!strcmp(argv[1], "paths"))
     paths();
+  else if (!strcmp(argv[1], "replayed_data"))
+    replayed_data();
+  else if (!strcmp(argv[1], "held_removed"))
+    held_removed();
+  else if (!strcmp(argv[1], "internal_full_events"))
+    internal_full_events();
   else if (!strcmp(argv[1], "ingress_state"))
     ingress_state();
   else if (!strcmp(argv[1], "input_class"))
