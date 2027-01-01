@@ -178,21 +178,35 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cat > notes.md <<'NOTES'
-          ## New in v0.10.1
+          ## New in v0.11.0
 
-          **Security and reliability fixes. Update every node that other people can reach, and boards in LoRa gateway mode.** In v0.10.0 and older, any peer that could reach a node could stop it or lock others out.
+          **Completes the security review that v0.10.1 began. Update every node that other people can reach, every git server, and boards that use Bluetooth or LoRa gateway mode.**
 
-          - **An announce from any peer can no longer stop a transport node.** `reticulum-c-node` exited; a gateway board stopped passing on announces until it was restarted.
-          - **A node with full tables keeps working.** It stopped reading from a connection whose packets found no place. Now the neighbour that uses the most places gives one up.
-          - **Idle connections no longer keep others out.** When every place is taken, a connection that has sent nothing is closed for the newcomer, and programs on the same machine always get in.
-          - **Silent links no longer lock up the git server, `rncp`, `rnx` and `rnsh` listeners.** A link that was never used makes way for a new one.
-          - **A program or peer that stops reading no longer holds up the whole node.** Its packets are dropped after about 3 seconds and it is disconnected after about 12, as in RNS. I2P connections are not covered yet.
-          - `reticulum-c-cp` on a filesystem without hard links no longer risks overwriting a file that appears at the same moment. The node's admin socket is private from the moment it is created.
+          - **A slow radio no longer holds up the whole node.** When more traffic arrived for a radio than it could send, every other connection stopped too. Now only the radio's own traffic waits or is dropped, and its senders take turns. In a test with two boards and a flooded LoRa link, the other connections lost 824 of 900 packets before and none now.
+          - **Gateway boards accept announces from nodes with the right time.** Boards have no clock. Once a board's time was more than 5 minutes behind, it ignored new destinations from every node with the right time.
+          - **Bluetooth pairing is protected against eavesdropping.** The boards use LE Secure Connections only, and a PIN pairs one device, with three attempts.
+          - **A captured packet or link request that is sent again is ignored.** A node remembers the last 1024 delivered to it (64 on boards) until it restarts.
+          - **Git server and tools:** text added to a signed commit no longer shows as valid on the pages, blocked identities have no rights in a group, and small crafted documents no longer keep the page server busy.
+          - **Programs:** text from others can no longer control your terminal or add lines to a configuration entry offered for pasting, a crafted signature no longer crashes `reticulum-c-ctl id -V --meta`, and automatic connections do not go to services on your own machine.
+          - **Also fixed:** the second file sent to `rncp` over one link, `rnsh` input lost without a message, and packets lost in a burst on a healthy connection.
+
+          ## Upgrading from v0.10.1
+
+          Settings, identities, saved paths and board stamps stay valid, and the shared library's ABI number is still 4.
+
+          - **Pair Bluetooth devices again.** After the firmware update, remove the board in the phone's or computer's Bluetooth settings and pair it once more with the PIN that is set. A second device needs a new PIN, which replaces the first device. Tested from a Linux PC, not yet with phones. On ESP32 boards, a device that imitates the address of the paired one can make the board forget the pairing; it gets no access, but a new PIN has to be set.
+          - **Reflash boards in LoRa gateway mode and boards that use Bluetooth.** Use the separate-parts command in `flash.txt` or the browser installer to keep their settings.
+          - **`release ... fetch` of the git tool keeps a file that exists and differs.** Add `--force` to replace it. New repository names may not start with a dot or end in `.releases`, `.work` or `.allowed`.
+          - **Connections that are too slow for their traffic lose packets** instead of slowing down the others. On a slow radio, packets that have waited 60 seconds are dropped.
+          - **Announces over slow radios follow `announce_cap`.** They were held to 2 % of the time whatever was configured.
+          - **For library users:** new are `rnc_node_set_clock_known()` (call it with 0 on a device without a clock), `rnc_node_event_source()` and `rnc_host_refuse_local()`.
+
+          `COMPATIBILITY.md` lists where this version is stricter than the Python reference.
 
           ## Upgrading from v0.10.0
 
-          - Nothing to configure. Settings, identities, saved paths and board stamps stay valid, and the shared library's ABI number is still 4.
-          - **Reflash boards in LoRa gateway mode.** Use the separate-parts command in `flash.txt` or the browser installer to keep their settings. Other boards do not pass on announces, so for them it is less urgent.
+          v0.10.1 fixed ways in which any peer could stop a node or lock others out.
+
           - **With many clients, an idle one can now be disconnected when a limit is reached**; before, the newcomer was refused. `COMPATIBILITY.md` lists the rules under "Full tables".
           - **For library users:** `rnc_node_input` now returns `RNC_AGAIN` only when its events must be polled first. A packet that finds no place in a table is dropped with `RNC_OK`.
 
@@ -270,7 +284,7 @@ jobs:
 
           `esp-idf-component.tar.gz` is the protocol core and the example application as ESP-IDF components (use it with `EXTRA_COMPONENT_DIRS`). `platformio-library.tar.gz` is the same as a PlatformIO library (`library.json`; `lib_deps = file:///path`). Both are source archives.
 
-          **Limits.** The boards talk to a host over serial or USB (or, on ESP32 once provisioned, over Wi-Fi and TCP), and over LoRa once configured (see above). In these node modes they have no Bluetooth; Bluetooth LE is available only in `rnode` mode. Hardware coverage is the short bench runs described above, including serial provisioning, routed LoRa requests and RNode-mode file transfers; other boards have build/model coverage. Wi-Fi hardware behavior, range, sustained load and stock RNode interoperability remain unverified. The same application logic passes host tests against reticulum-c-node and the reference Reticulum. The nRF52 board definitions for the RAK4631, T114 and T-Echo are derived from the Adafruit nRF52840 Feather and assume the Adafruit bootloader; serial DFU has been exercised on the T-Echo. It is a leaf node (no forwarding) unless the LoRa gateway mode is configured. The `rnode` mode (a host-driven LoRa modem for Sideband or rnsd, over USB or, once a PIN is set, Bluetooth LE) has been run on a T-Echo: driven over USB by this project's host adapter, and over Bluetooth LE from a Linux PC and from Sideband on one Android phone, which connected while the T-Echo exchanged packets with a Supreme over the air. Sideband showing the announces the board receives, other phones, rnsd, the reference RNodeInterface in its own Bluetooth mode (over USB it configured the T-Echo and sent announces with its default timing; through a Bluetooth bridge only once its 0.25 second readback wait was lengthened), range, and the ESP32 Bluetooth transport (compiled only) remain unverified.
+          **Limits.** The boards talk to a host over serial or USB (or, on ESP32 once provisioned, over Wi-Fi and TCP), and over LoRa once configured (see above). In these node modes they have no Bluetooth; Bluetooth LE is available only in `rnode` mode. Hardware coverage is the short bench runs described above, including serial provisioning, routed LoRa requests and RNode-mode file transfers; other boards have build/model coverage. Wi-Fi hardware behavior, range, sustained load and stock RNode interoperability remain unverified. The same application logic passes host tests against reticulum-c-node and the reference Reticulum. The nRF52 board definitions for the RAK4631, T114 and T-Echo are derived from the Adafruit nRF52840 Feather and assume the Adafruit bootloader; serial DFU has been exercised on the T-Echo. It is a leaf node (no forwarding) unless the LoRa gateway mode is configured. The `rnode` mode (a host-driven LoRa modem for Sideband or rnsd, over USB or, once a PIN is set, Bluetooth LE) has been run on a T-Echo: driven over USB by this project's host adapter, and over Bluetooth LE from a Linux PC and from Sideband on one Android phone, which connected while the T-Echo exchanged packets with a Supreme over the air. Sideband showing the announces the board receives, other phones, rnsd, the reference RNodeInterface in its own Bluetooth mode (over USB it configured the T-Echo and sent announces with its default timing; through a Bluetooth bridge only once its 0.25 second readback wait was lengthened), and range remain unverified. Pairing and data over Bluetooth LE with this version were tested from a Linux PC on a T-Beam Supreme (ESP32-S3) and a XIAO nRF52840, not with phones.
 
           Check every download with `sha256sum -c SHA256SUMS`.
           NOTES
