@@ -30,6 +30,8 @@
  *      constant) and is in the past, so the clock is normally late.
  *   3. rnc_mcu_app_set_unix lets a port move the clock forward when a host or
  *      user tells it the real time; going backwards is refused.
+ * Until 1 or 3 has given the time, announces from others are not refused for being ahead of this clock
+ * (rnc_node_set_clock_known): with the clock behind, that is everyone who has the right time.
  */
 #include "rnc_mcu_platform.h"
 #include <stddef.h>

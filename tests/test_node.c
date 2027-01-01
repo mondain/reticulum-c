@@ -1067,6 +1067,35 @@ static unsigned announces_out(rnc_node *n, const uint8_t destination[16], uint64
     }
   return count;
 }
+/* An announce from the future is refused by a node that knows the time. One that does not must take it, pass it on,
+ * and still tell a newer announce from an older one. */
+static void future_announce(void) {
+  rnc_identity src = identity(), self = identity();
+  rnc_node *n = rnc_node_new(&self, 1, rng, NULL);
+  rnc_packet near_limit, far, older, newer;
+  rnc_route route;
+  uint64_t at;
+  CHECK(rnc_node_set_clock_known(NULL, 1) == RNC_INVALID);
+  CHECK(n && rnc_node_add_interface(n, 1, 1000000) == RNC_OK && rnc_node_add_interface(n, 2, 1000000) == RNC_OK);
+  CHECK(rnc_announce_create(&src, "future.test", NULL, 0, 1300, rng, NULL, &near_limit) == RNC_OK);
+  CHECK(rnc_announce_create(&src, "future.test", NULL, 0, 800000, rng, NULL, &older) == RNC_OK);
+  CHECK(rnc_announce_create(&src, "future.test", NULL, 0, 900000, rng, NULL, &far) == RNC_OK);
+  CHECK(rnc_announce_create(&src, "future.test", NULL, 0, 900001, rng, NULL, &newer) == RNC_OK);
+  CHECK(rnc_node_input(n, 1, &far, 1000, 10) == RNC_PROTOCOL);
+  CHECK(rnc_node_route_at(n, 0, 10, &route) != RNC_OK);
+  CHECK(rnc_node_input(n, 1, &near_limit, 1000, 20) == RNC_OK);
+  CHECK(rnc_node_route_at(n, 0, 20, &route) == RNC_OK && route.announced_at == 1300);
+  CHECK(rnc_node_set_clock_known(n, 0) == RNC_OK);
+  CHECK(rnc_node_input(n, 1, &far, 1000, 30) == RNC_OK);
+  CHECK(rnc_node_route_at(n, 0, 30, &route) == RNC_OK && route.announced_at == 900000);
+  CHECK(announces_out(n, far.destination, 1000, 15000, &at) > 0);
+  CHECK(rnc_node_input(n, 2, &older, 1000, 20000) == RNC_OK);
+  CHECK(rnc_node_route_at(n, 0, 20000, &route) == RNC_OK && route.announced_at == 900000);
+  CHECK(rnc_node_set_clock_known(n, 1) == RNC_OK);
+  CHECK(rnc_node_input(n, 1, &newer, 1000, 20010) == RNC_PROTOCOL);
+  CHECK(rnc_node_route_at(n, 0, 20010, &route) == RNC_OK && route.announced_at == 900000);
+  rnc_node_free(n);
+}
 /* An announce carries whole seconds, and receivers take a second one of the same second for a replay of the first. */
 static void announce_same_second(void) {
   rnc_identity id = identity();
@@ -1706,6 +1735,8 @@ int main(int argc, char **argv) {
     ingress_state();
   else if (!strcmp(argv[1], "event_source"))
     event_source();
+  else if (!strcmp(argv[1], "future_announce"))
+    future_announce();
   else if (!strcmp(argv[1], "input_class"))
     input_class();
   else if (!strcmp(argv[1], "routing"))

@@ -596,8 +596,8 @@ every 5 to 20 ms (more often at higher baud rates; the example UART buffer is 2 
 
 ## Unix time policy
 
-Announces carry a unix timestamp. A receiving node drops an announce more than 300
-seconds in the future, and the reference stack ignores an announce that is not newer
+Announces carry a unix timestamp. A node of this project that knows the time drops an announce more
+than 300 seconds in the future, and the reference stack ignores an announce that is not newer
 than the one behind its stored path. Boards usually have no clock, so the
 application keeps its own, which never goes backwards and is normally late:
 
@@ -615,12 +615,16 @@ application keeps its own, which never goes backwards and is normally late:
    two minutes of announced time, once.)
 3. rnc_mcu_app_set_unix() moves the clock forward when the host or a user tells
    the device the real time (a port can wire this to a command or a GPS fix).
-   
+
+As long as neither 1 nor 3 has given the time, the board does not refuse announces for being ahead of
+its own clock: it is behind by an unknown amount, and everyone with the right time is ahead of it. Up to
+0.10.1 it did refuse them, so a gateway more than 300 seconds behind learned no new destinations
+from nodes with the right time.
 
 Consequences: until a real source is wired in, the clock is behind real time, by the
 time since the build less the time the board has been running (a restart resumes from
 the last announce, so up to an announce interval of running time is also lost). This
-only matters for logs and for peers that compare timestamps with their own clock.
+matters for logs and for peers that compare timestamps with their own clock.
 Rebuild or set the time to bring it up to date. Flash writes for the mark: one NVS
 write per announce (every 10 minutes by default), and at most one per 10 seconds when
 path requests keep coming.
@@ -693,6 +697,9 @@ no test has had a stock RNode on the other end. Sizes are the payload sent; "int
 | 2026-12-23 | T-Beam Supreme and T-Echo, both RNode mode, same code; 915 MHz, 500 kHz, SF8, CR 4/5, 2 dBm, airtime limit 100 % | One 8 KiB file each way between `reticulum-c-node` and an RNS 1.6.2 node, both requiring stamps; the two programs taking turns on one radio | Files intact, in 17 s and 15 s. RNS could not configure a radio that `reticulum-c-node` had used, because it was left on: fixed in the node, then 3 of 3 starts on each board |
 | 2026-12-31 | Heltec V3 (serial mode, LoRa gateway, 0 dBm) with 0.10.0, then with the 0.10.1 release image over it, settings and stamp kept; T-Echo in RNode mode as the other radio, with 0.10.0 and then 0.10.1; 915 MHz, 500 kHz, SF8, CR 4/5 | Given over the cable, counted over LoRa: 20 data packets and 20 link requests for a destination behind LoRa; an announce too long to be passed on, then three new ones. With 0.10.1 also `/echo` and `/info` over LoRa through `reticulum-c-node` and through an RNS 1.6.2 node | 0.10.0: 8 of 20 packets and 8 of 20 link requests passed on, and none of the three announces. 0.10.1: 20, 20 and all three. Both requests answered through both nodes (RSSI -46 dBm, SNR 12 dB). An announce given in the first seconds after a restart waited up to 23 s behind the board's own, with both versions |
 | 2026-12-31 | XIAO nRF52840 Wio-SX1262 and T-Beam Supreme, both RNode mode, updated in place with the 0.10.1 release images (the XIAO over serial DFU); 915 MHz, 500 kHz, SF8, CR 4/5, 2 dBm | 20 packets of 490 bytes each way, 0.75 s apart: with only the XIAO updated, then with both | 20 of 20 intact in each direction, both times, and both boards still in RNode mode. The Supreme had 0.10.0 before; the XIAO's earlier version was not read |
+| 2027-01-01 | T-Beam Supreme (RNode mode, 2 dBm) as the radio of `reticulum-c-node`, Heltec V3 (serial mode, LoRa gateway, 0 dBm) at the far end, firmware unchanged; 915 MHz, 500 kHz, SF8, CR 4/5, airtime limit 100 %; the node of `137a14e`, then of `722c349` (slow interfaces no longer hold up the node) | One connection sends 15 packets of 400 bytes a second for a destination behind the radio, for 45 s; two others exchange 20 packets a second; one sends a message over the radio every 2 s, counted until 3 s after the flood | Before: 76 of 900 packets between the two arrived, none of 300 in the 18 s after the flood; 3 of 23 messages. After: 900 of 900 in about 1 ms, 300 of 300; 15 of 23 messages. A 30 s flood with 18 s to wait for the rest: 15 of 15 messages in one run and 11 of 15 in another (with the Heltec firmware of the last row below), after 7 to 8 s on average (0.5 s without the flood); why the four were lost was not looked into. `flow_control = yes` did not shorten that |
+| 2027-01-01 | The same Heltec V3, its clock 56 minutes behind | New destinations announced over the cable and over LoRa, stamped ahead of the board's clock | 200 s ahead: passed on. 600 s ahead: dropped. Fixed after this run (see "Unix time policy" and the next row) |
+| 2027-01-01 | The same Heltec V3 with the fix (code of `daffdfa`), settings kept, its clock 22 minutes behind; T-Beam Supreme as before | The same, and new destinations stamped with the right time | 200 s and 600 s ahead and the right time: passed on, over the cable and over LoRa |
 
 Never run on a bench: T-Beam v1.0/v1.1, T3-S3, Heltec V2, RAK4631, Heltec T114, the ESP-IDF builds, the ESP32
 Bluetooth transport, Wi-Fi mode, and the SX1302 concentrator program (`mcu/sx1302/`).

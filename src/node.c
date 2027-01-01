@@ -227,6 +227,7 @@ struct rnc_node {
   const rnc_packet *input_packet;
   unsigned input_class; /* RNC_INPUT_* of the last rnc_node_input */
   int releasing;
+  int clock_unknown; /* see rnc_node_set_clock_known */
   node_rate rates[RNC_NODE_RATES];
   node_queued queued[RNC_NODE_QUEUE];
   rnc_node_event events[RNC_NODE_EVENTS];
@@ -2249,7 +2250,7 @@ static rnc_result announced(rnc_node *n, uint32_t ingress, rnc_packet *p,
     }
   }
   stamp = announce_time(&a);
-  if (stamp > unix_seconds && stamp - unix_seconds > 300)
+  if (!n->clock_unknown && stamp > unix_seconds && stamp - unix_seconds > 300)
     return RNC_PROTOCOL;
   known_remember(n, &a, stamp, now, link_cost);
   route = route_find(n, p->destination, now);
@@ -2905,6 +2906,12 @@ rnc_result rnc_node_send_tracked(rnc_node *n, const rnc_packet *packet,
   t->sent = now;
   t->expiry = after(now, timeout);
   memcpy(hash, digest, 32);
+  return RNC_OK;
+}
+rnc_result rnc_node_set_clock_known(rnc_node *n, int known) {
+  if (!n)
+    return RNC_INVALID;
+  n->clock_unknown = !known;
   return RNC_OK;
 }
 uint32_t rnc_node_event_source(const rnc_node *n) { return n ? n->polled_source : 0u; }

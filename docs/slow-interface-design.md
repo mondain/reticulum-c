@@ -1,7 +1,7 @@
 # A slow interface must not hold up the node: design
 
-Status: approved and built 2027-01-01 (all five rules); not yet run on a real radio. What came out differently is
-under "As built". The numbers come from a measuring program and a trial copy of
+Status: approved and built 2027-01-01 (all five rules), and run on a real radio the same day (the bench record in
+`mcu/README.md`). What came out differently is under "As built". The numbers come from a measuring program and a trial copy of
 `src/host_posix.c`, both thrown away.
 
 ## The problem
