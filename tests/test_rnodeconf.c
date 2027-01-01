@@ -41,7 +41,7 @@ typedef struct device {
   uint8_t eeprom[296], cfg[200];
   uint8_t pending_conf[4 + 4 + 1 + 1 + 1]; /* freq, bw, txp, sf, cr */
   unsigned char board, platform, mcu, fw_major, fw_minor;
-  int provisioned;
+  int provisioned, short_rom;
 } device;
 static void put_be32(uint8_t *p, uint32_t v) {
   p[0] = (uint8_t)(v >> 24);
@@ -65,6 +65,7 @@ static void device_init(device *d, const uint8_t *signature) {
   d->fw_major = 1;
   d->fw_minor = 74;
   d->provisioned = 1;
+  d->short_rom = 0;
   info[0] = 0xc1; /* Heltec LoRa32 v3 */
   info[1] = 0xca; /* 850 - 950 MHz, SX1262, 22 dBm */
   info[2] = 3;
@@ -165,7 +166,7 @@ static void handle_frame(device *d, int fd, FILE *log, uint8_t cmd,
     emit(fd, 0x60, hash, 33);
     break;
   case 0x51:
-    emit(fd, 0x51, d->eeprom, sizeof(d->eeprom));
+    emit(fd, 0x51, d->eeprom, d->short_rom ? 4 : sizeof(d->eeprom));
     break;
   case 0x6d:
     emit(fd, 0x6d, d->cfg, sizeof(d->cfg));
@@ -476,6 +477,15 @@ static int log_has(const emu *e, const char *line) {
       return 1;
   return 0;
 }
+/* the tool is done when its last frame is sent, the device a moment later */
+static int log_gets(const emu *e, const char *line) {
+  unsigned i;
+  for (i = 0; i < 500 && !log_has(e, line); ++i) {
+    struct timespec t = {0, 10000000};
+    nanosleep(&t, NULL);
+  }
+  return log_has(e, line);
+}
 /* The bytes each setting puts on the wire. */
 static void settings(const char *exe) {
   char dir[64], out[8192];
@@ -496,30 +506,30 @@ static void settings(const char *exe) {
         strstr(out, "Setting WiFi SSID to: MyNet") &&
         strstr(out, "Setting WiFi static IP to: 192.168.1.9") &&
         strstr(out, "Setting WiFi to station mode"));
-  CHECK(log_has(&e, "46:01") && log_has(&e, "45:ff") && log_has(&e, "64:0f") &&
-        log_has(&e, "67:01") && log_has(&e, "65:4d") && log_has(&e, "69:01") &&
-        log_has(&e, "6e:06") && log_has(&e, "6b:4d794e657400") &&
+  CHECK(log_gets(&e, "46:01") && log_gets(&e, "45:ff") && log_gets(&e, "64:0f") &&
+        log_gets(&e, "67:01") && log_gets(&e, "65:4d") && log_gets(&e, "69:01") &&
+        log_gets(&e, "6e:06") && log_gets(&e, "6b:4d794e657400") &&
         log_has(&e, "6c:736563726574706173730") == 0 &&
-        log_has(&e, "6c:73656372657470617373" "00") &&
-        log_has(&e, "84:c0a80109") && log_has(&e, "85:ffffff00") &&
-        log_has(&e, "6a:01") && log_has(&e, "0a:ff"));
+        log_gets(&e, "6c:73656372657470617373" "00") &&
+        log_gets(&e, "84:c0a80109") && log_gets(&e, "85:ffffff00") &&
+        log_gets(&e, "6a:01") && log_gets(&e, "0a:ff"));
   CHECK(tool(exe, out, sizeof(out), "-B", "-x", "-w", "off", "--ssid", "none",
              "--ip", "none", "-D", "0", "-t", "0", e.port, NULL) == 0);
   CHECK(strstr(out, "Disabling Bluetooth...") && strstr(out, "Enabling interference avoidance") &&
         strstr(out, "Disabling WiFi...") && strstr(out, "Deleting WiFi SSID") &&
         strstr(out, "Setting WiFi IP to DHCP...") && strstr(out, "Disabling display blanking"));
-  CHECK(log_has(&e, "46:00") && log_has(&e, "69:00") && log_has(&e, "6a:00") &&
-        log_has(&e, "6b:00") && log_has(&e, "84:00000000") && log_has(&e, "64:00"));
+  CHECK(log_gets(&e, "46:00") && log_gets(&e, "69:00") && log_gets(&e, "6a:00") &&
+        log_gets(&e, "6b:00") && log_gets(&e, "84:00000000") && log_gets(&e, "64:00"));
   /* radio parameters, then save as TNC mode, then back to normal */
   CHECK(tool(exe, out, sizeof(out), "-T", "--freq", "433775000", "--bw", "125000",
              "--txp", "7", "--sf", "10", "--cr", "5", e.port, NULL) == 0);
   CHECK(strstr(out, "Device set to TNC operating mode"));
-  CHECK(log_has(&e, "01:19dae198") && log_has(&e, "02:0001e848") &&
-        log_has(&e, "03:07") && log_has(&e, "04:0a") && log_has(&e, "05:05") &&
-        log_has(&e, "06:01") && log_has(&e, "53:00"));
+  CHECK(log_gets(&e, "01:19dae198") && log_gets(&e, "02:0001e848") &&
+        log_gets(&e, "03:07") && log_gets(&e, "04:0a") && log_gets(&e, "05:05") &&
+        log_gets(&e, "06:01") && log_gets(&e, "53:00"));
   CHECK(tool(exe, out, sizeof(out), "-N", e.port, NULL) == 0 &&
         strstr(out, "Device set to normal (host-controlled) operating mode") &&
-        log_has(&e, "54:00"));
+        log_gets(&e, "54:00"));
   emu_stop(&e);
   remove_dir(dir);
   puts("rnodeconf settings tests passed");
@@ -553,6 +563,9 @@ static void refusals(const char *exe) {
 }
 static void unprovisioned(device *d) {
   d->eeprom[0x9b] = 0xff;
+}
+static void short_rom(device *d) {
+  d->short_rom = 1;
 }
 static void corrupt(device *d) {
   d->eeprom[0x0b] ^= 0x01; /* the checksum no longer matches */
@@ -608,6 +621,11 @@ static void signature_checks(const char *exe) {
   CHECK(tool(exe, out, sizeof(out), "-T", "--freq", "868000000", "--bw", "125000",
              "--txp", "10", "--sf", "8", "--cr", "5", e.port, NULL) != 0 &&
         !log_has(&e, "53:00"));
+  emu_stop(&e);
+  /* an answer that is too short to hold the settings: none are made up from it */
+  emu_start_with(&e, dir, NULL, 0, short_rom);
+  CHECK(tool(exe, out, sizeof(out), "-c", e.port, NULL) != 0 && strstr(out, "Could not read the device configuration") &&
+        !strstr(out, "Bluetooth"));
   emu_stop(&e);
   emu_start_with(&e, dir, NULL, 0, corrupt);
   CHECK(tool(exe, out, sizeof(out), "-i", e.port, NULL) != 0 &&

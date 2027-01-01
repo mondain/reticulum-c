@@ -466,7 +466,7 @@ static void handle_execute(session *s, const uint8_t *data, size_t size,
                     opt_uint(&root.kids[8]), opt_uint(&root.kids[9])) != 0)
     terminate(s, "Unable to start process", now);
 }
-static void handle_stdin(session *s, const uint8_t *data, size_t size) {
+static void handle_stdin(session *s, const uint8_t *data, size_t size, uint64_t now) {
   uint8_t chunk[RNC_LINK_MAX_MDU + 16];
   uint16_t stream = 0;
   int eof = 0;
@@ -475,17 +475,18 @@ static void handle_stdin(session *s, const uint8_t *data, size_t size) {
           RNC_OK ||
       stream != STREAM_STDIN)
     return;
-  if (n) {
+  if (n && s->in_fd >= 0) { /* nothing is kept for a command whose input is closed */
     if (s->stdin_len + n > s->stdin_cap) {
       size_t cap = s->stdin_cap ? s->stdin_cap : 4096;
       uint8_t *grown;
       while (cap < s->stdin_len + n)
         cap *= 2;
-      if (cap > STDIN_MAX)
+      /* a part left out would go unnoticed, and the command work on with the rest */
+      grown = cap > STDIN_MAX ? NULL : realloc(s->stdin_buf, cap);
+      if (!grown) {
+        terminate(s, "The command does not read its input, too much of it is waiting", now);
         return;
-      grown = realloc(s->stdin_buf, cap);
-      if (!grown)
-        return;
+      }
       s->stdin_buf = grown;
       s->stdin_cap = cap;
     }
@@ -541,7 +542,7 @@ static void handle_message(session *s, const rnc_link_event *e, uint64_t now) {
         (void)ioctl(s->out_fd, TIOCSWINSZ, &ws);
       }
     } else if (e->message_type == MSG_STREAM)
-      handle_stdin(s, e->data, e->size);
+      handle_stdin(s, e->data, e->size, now);
     else if (e->message_type == MSG_NOOP)
       (void)send_message(s->link, MSG_NOOP, NULL, 0, now);
   }

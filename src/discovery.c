@@ -232,6 +232,26 @@ static int take_text(rmp *r, char *out, size_t capacity) {
   out[n] = 0;
   return 1;
 }
+/* Text that stays on one line and does nothing to a terminal: no control characters but the tab, neither those of
+ * ASCII nor U+0080 to U+009F, and no Unicode line or paragraph separator. What is announced ends up in a
+ * configuration entry to paste, where a line break would add settings of the announcer's choosing. */
+static int plain_text(const char *text) {
+  const unsigned char *p = (const unsigned char *)text;
+  for (; *p; p++) {
+    if ((*p < 0x20 && *p != '\t') || *p == 0x7f)
+      return 0;
+    if (*p == 0xc2 && p[1] >= 0x80 && p[1] <= 0x9f)
+      return 0;
+    if (*p == 0xe2 && p[1] == 0x80 && (p[2] == 0xa8 || p[2] == 0xa9))
+      return 0;
+  }
+  return 1;
+}
+/* every text of an announcement but the name, which is cleaned instead */
+static int plain_info(const rnc_discovery_info *info) {
+  return plain_text(info->impl_name) && plain_text(info->version) && plain_text(info->reachable_on) &&
+         plain_text(info->modulation) && plain_text(info->ifac_netname) && plain_text(info->ifac_netkey);
+}
 /* float64/float32 (or nil, reported through *has) */
 static int take_real_or_nil(rmp *r, int *has, double *value) {
   uint64_t bits;
@@ -427,6 +447,8 @@ static rnc_result decode_info(const uint8_t *packed, size_t size,
     }
   }
   if (r.i != r.n)
+    return RNC_PROTOCOL;
+  if (!plain_info(&info))
     return RNC_PROTOCOL;
   /* fields the reference reads without a default */
   kind = kind_of(info.type);
@@ -657,8 +679,8 @@ void rnc_discovery_sanitize_name(const char *name, char *out, size_t capacity) {
   if (!name)
     return;
   for (; *name && n + 1 < capacity; name++)
-    if ((unsigned char)*name < 128)
-      out[n++] = *name;
+    if ((unsigned char)*name < 128 && (isspace((unsigned char)*name) || isprint((unsigned char)*name)))
+      out[n++] = isspace((unsigned char)*name) ? ' ' : *name; /* a line break or tab within a name is a space */
   out[n] = 0;
   start = 0;
   while (out[start] && isspace((unsigned char)out[start]))
@@ -719,6 +741,8 @@ rnc_result rnc_discovery_config_entry(const rnc_discovery_info *info,
   int n;
   if (!info || !out || !capacity)
     return RNC_INVALID;
+  if (!plain_text(info->name) || !plain_info(info))
+    return RNC_PROTOCOL;
   kind = kind_of(info->type);
   hex_text(info->transport_id, 16, identity);
   network[0] = passphrase[0] = 0;
@@ -1097,7 +1121,8 @@ rnc_result rnc_discovery_record_unpack(const uint8_t *data, size_t size,
     } else if (!rmp_skip_depth(&r, 0))
       return RNC_PROTOCOL;
   }
-  if (r.i != r.n || kind_of(rec.info.type) == T_NONE || !rec.info.name[0])
+  if (r.i != r.n || kind_of(rec.info.type) == T_NONE || !rec.info.name[0] || !plain_text(rec.info.name) ||
+      !plain_info(&rec.info))
     return RNC_PROTOCOL;
   rec.info.has_frequency |= rec.info.frequency != 0;
   rec.info.has_bandwidth |= rec.info.bandwidth != 0;

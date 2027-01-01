@@ -1447,6 +1447,160 @@ static void discovery_listen(const char *exe) {
   remove_tree(dir);
   puts("node discovery listening tests passed");
 }
+static void hex_of(const uint8_t *data, size_t n, char *out);
+static void file_bytes(const char *path, const char *data, size_t n);
+/* puts a record into a daemon's discovery store, as if it had been heard `age` seconds ago */
+static void store_record(const char *store, unsigned serial, const char *name, const char *address, double age,
+                         uint32_t heard) {
+  rnc_discovery_record r;
+  uint8_t data[RNC_DISCOVERY_RECORD_MAX], hash[32];
+  char hex[65], path[500];
+  size_t n;
+  memset(&r, 0, sizeof(r));
+  strcpy(r.info.type, "BackboneInterface");
+  r.info.transport = 1;
+  r.info.transport_id[0] = r.network_id[0] = (uint8_t)serial;
+  r.info.transport_id[1] = r.network_id[1] = (uint8_t)(serial >> 8);
+  r.info.transport_id[2] = r.network_id[2] = 9;
+  strcpy(r.info.impl_name, "RNS");
+  strcpy(r.info.version, "1.6.2");
+  CHECK(snprintf(r.info.name, sizeof(r.info.name), "%s", name) > 0);
+  CHECK(snprintf(r.info.reachable_on, sizeof(r.info.reachable_on), "%s", address) > 0);
+  r.info.has_port = 1;
+  r.info.port = 4242;
+  r.value = 8;
+  r.hops = 1;
+  r.received = r.discovered = r.last_heard = (double)time(NULL) - age;
+  r.heard_count = heard;
+  CHECK(rnc_discovery_config_entry(&r.info, 1, r.config_entry, sizeof(r.config_entry)) == RNC_OK);
+  CHECK(rnc_discovery_record_pack(&r, data, sizeof(data), &n) == RNC_OK && rnc_discovery_hash(&r.info, hash) == RNC_OK);
+  hex_of(hash, 32, hex);
+  CHECK(snprintf(path, sizeof(path), "%s/%s", store, hex) > 0);
+  file_bytes(path, (const char *)data, n);
+}
+/* A store full of interfaces heard of once does not keep a new one out, and one heard of again and again stays. */
+static void discovery_full(const char *exe) {
+  unsigned round;
+  for (round = 0; round < 2; ++round) { /* recent records, then ones past their time that nobody has listed since */
+    char dir[] = "/tmp/rnc-node-df-XXXXXX", acfg[256], akey[256], aadmin[256], bcfg[256], bkey[256], badmin[256],
+         bstate[256], store[300], name[64], aid[33], bid[33];
+    unsigned port = unused_port(), i, files = 0;
+    int afd, bfd, found = 0;
+    pid_t a, b;
+    DIR *d;
+    struct dirent *e;
+    CHECK(mkdtemp(dir));
+    CHECK(snprintf(acfg, sizeof(acfg), "%s/a.config", dir) > 0 && snprintf(akey, sizeof(akey), "%s/a.identity", dir) > 0);
+    CHECK(snprintf(aadmin, sizeof(aadmin), "%s/a.admin", dir) > 0 && snprintf(bcfg, sizeof(bcfg), "%s/b.config", dir) > 0);
+    CHECK(snprintf(bkey, sizeof(bkey), "%s/b.identity", dir) > 0 && snprintf(badmin, sizeof(badmin), "%s/b.admin", dir) > 0);
+    CHECK(snprintf(bstate, sizeof(bstate), "%s/b.state", dir) > 0 && snprintf(store, sizeof(store), "%s.discovery", bstate) > 0);
+    CHECK(!mkdir(store, 0700));
+    for (i = 0; i < 255; ++i) {
+      CHECK(snprintf(name, sizeof(name), "Filler %u", i) > 0);
+      store_record(store, i + 1, name, "198.51.100.9", round ? 8 * 86400.0 : 60.0 + i, 0);
+    }
+    store_record(store, 300, "Regular Relay", "198.51.100.10", 3000, 40);
+    write_config(acfg,
+                 "[reticulum]\nenable_transport = Yes\nshare_instance = No\ndiscovery_job_interval = 1\n[interfaces]\n"
+                 "[[Public]]\ntype = BackboneInterface\nlisten_ip = 127.0.0.1\nport = %u\ndiscoverable = yes\n"
+                 "discovery_name = Alpha Relay\ndiscovery_stamp_value = 8\nreachable_on = 198.51.100.4\n"
+                 "announce_interval_seconds = 2\n", port);
+    write_config(bcfg,
+                 "[reticulum]\nenable_transport = No\nshare_instance = No\ndiscover_interfaces = yes\n"
+                 "required_discovery_value = 8\n[interfaces]\n[[Up]]\ntype = TCPClientInterface\n"
+                 "target_host = 127.0.0.1\ntarget_port = %u\nreconnect_wait = 1\n", port);
+    a = start(exe, acfg, akey, aadmin, &afd);
+    ready_line(afd, aid);
+    b = start_with_state(exe, bcfg, bkey, badmin, bstate, &bfd);
+    ready_line(bfd, bid);
+    for (i = 0; i < 150 && !found; ++i) { /* the store is read, not the daemon asked: listing makes room */
+      struct timespec t = {0, 100000000};
+      nanosleep(&t, NULL);
+      found = store_holds(store, "Alpha Relay");
+    }
+    CHECK(found);
+    CHECK(store_holds(store, "Regular Relay"));
+    d = opendir(store);
+    CHECK(d);
+    while ((e = readdir(d)) != NULL)
+      files += e->d_name[0] != '.';
+    closedir(d);
+    CHECK(files == (round ? 2u : 256u)); /* what went is gone from the store too */
+    stop(b, bfd);
+    stop(a, afd);
+    remove_tree(dir);
+  }
+  puts("node full discovery table tests passed");
+}
+static unsigned status_count(const char *admin, const char *needle);
+/* An announce cannot make the daemon connect to a service of its own machine, however the address is written. */
+static void discovery_local(const char *exe) {
+  static const char *const local[] = {"127.0.0.1", "127.0.0.2", "0.0.0.0", "0.1.2.3", "::1", "::", "::ffff:127.0.0.1",
+                                      "localhost", "LocalHost.", "db.localhost", "0x7f.1", "::ffff:0.0.0.0"};
+  char dir[] = "/tmp/rnc-node-lo-XXXXXX", cfg[256], key[256], admin[256], state[256], store[300], id[33], name[32];
+  size_t i;
+  int fd;
+  pid_t p;
+  struct timespec t = {1, 0};
+  CHECK(mkdtemp(dir));
+  CHECK(snprintf(cfg, sizeof(cfg), "%s/config", dir) > 0 && snprintf(key, sizeof(key), "%s/identity", dir) > 0);
+  CHECK(snprintf(admin, sizeof(admin), "%s/admin", dir) > 0 && snprintf(state, sizeof(state), "%s/state", dir) > 0);
+  CHECK(snprintf(store, sizeof(store), "%s.discovery", state) > 0 && !mkdir(store, 0700));
+  for (i = 0; i < sizeof(local) / sizeof(*local); ++i) {
+    CHECK(snprintf(name, sizeof(name), "Local %u", (unsigned)i) > 0);
+    store_record(store, (unsigned)i + 1, name, local[i], 60, 0);
+  }
+  store_record(store, 50, "Elsewhere", "198.51.100.7", 60, 0);
+  write_config(cfg, "[reticulum]\nenable_transport = No\nshare_instance = No\ndiscover_interfaces = yes\n"
+                    "autoconnect_discovered_interfaces = 16\n[interfaces]\n[[Server]]\n"
+                    "type = TCPServerInterface\nlisten_ip = 127.0.0.1\nlisten_port = %u\n", unused_port());
+  p = start_with_state(exe, cfg, key, admin, state, &fd);
+  ready_line(fd, id);
+  nanosleep(&t, NULL);
+  CHECK(status_count(admin, "id=21472870") == 1); /* only the one elsewhere: ids from AUTOCONNECT_ID_BASE up */
+  stop(p, fd);
+  remove_tree(dir);
+  puts("node discovery local address tests passed");
+}
+/* After a reload the daemon still knows its configured connections: with remote management on, it held on to the
+ * settings of the reload itself, which are gone by then. */
+static void discovery_reload(const char *exe) {
+  char dir[] = "/tmp/rnc-node-rl-XXXXXX", acfg[256], akey[256], aadmin[256], bcfg[256], bkey[256], badmin[256], aid[33],
+       bid[33];
+  unsigned port = unused_port();
+  int afd, bfd;
+  pid_t a, b;
+  struct timespec t = {2, 0};
+  CHECK(mkdtemp(dir));
+  CHECK(snprintf(acfg, sizeof(acfg), "%s/a.config", dir) > 0 && snprintf(akey, sizeof(akey), "%s/a.identity", dir) > 0);
+  CHECK(snprintf(aadmin, sizeof(aadmin), "%s/a.admin", dir) > 0 && snprintf(bcfg, sizeof(bcfg), "%s/b.config", dir) > 0);
+  CHECK(snprintf(bkey, sizeof(bkey), "%s/b.identity", dir) > 0 && snprintf(badmin, sizeof(badmin), "%s/b.admin", dir) > 0);
+  write_config(acfg,
+               "[reticulum]\nenable_transport = Yes\nshare_instance = No\ndiscovery_job_interval = 1\n[interfaces]\n"
+               "[[Public]]\ntype = BackboneInterface\nlisten_ip = 127.0.0.1\nport = %u\ndiscoverable = yes\n"
+               "discovery_name = Alpha Relay\ndiscovery_stamp_value = 8\nreachable_on = 127.0.0.1\n"
+               "announce_interval_seconds = 2\n", port);
+  write_config(bcfg,
+               "[reticulum]\nenable_transport = No\nshare_instance = No\ndiscover_interfaces = yes\n"
+               "required_discovery_value = 8\nautoconnect_discovered_interfaces = 2\n"
+               "autoconnect_unverified_implementations = yes\nautoconnect_allow_local = yes\n"
+               "enable_remote_management = yes\nremote_management_allowed = 00112233445566778899aabbccddeeff\n"
+               "[interfaces]\n[[Up]]\ntype = TCPClientInterface\ntarget_host = 127.0.0.1\ntarget_port = %u\n"
+               "reconnect_wait = 1\n", port);
+  b = start(exe, bcfg, bkey, badmin, &bfd);
+  ready_line(bfd, bid);
+  CHECK(!kill(b, SIGHUP));
+  nanosleep(&t, NULL);
+  a = start(exe, acfg, akey, aadmin, &afd);
+  ready_line(afd, aid);
+  CHECK(listed_within(badmin, "Alpha Relay", 30));
+  nanosleep(&t, NULL);
+  CHECK(status_count(badmin, "id=21472870") == 0); /* it is connected to it already */
+  stop(b, bfd);
+  stop(a, afd);
+  remove_tree(dir);
+  puts("node discovery reload tests passed");
+}
 /* Auto-connect: a bootstrap link brings the announce of a Backbone interface;
  * the daemon connects to it, drops the bootstrap link once enough auto-connected
  * interfaces are up, and falls back to bootstrap when they all go away. */
@@ -2238,6 +2392,7 @@ typedef struct disc_spec {
   double latitude, longitude, height;
   long long frequency, bandwidth;
   double heard_ago, found_ago;
+  const char *netkey;
 } disc_spec;
 static void disc_write(const char *store, const disc_spec *d, unsigned serial) {
   uint8_t buf[4096];
@@ -2248,7 +2403,7 @@ static void disc_write(const char *store, const disc_spec *d, unsigned serial) {
   FILE *f;
   rnc_rpc_writer_init(&w, buf, sizeof(buf));
   entries = 13 + (d->impl_name ? 2 : 0) + (d->reachable_on ? 1 : 0) + (d->port ? 1 : 0) + (d->lxmf ? 1 : 0) +
-            (d->frequency ? 2 : 0) + (d->sf ? 2 : 0) + (d->modulation ? 1 : 0);
+            (d->frequency ? 2 : 0) + (d->sf ? 2 : 0) + (d->modulation ? 1 : 0) + (d->netkey ? 1 : 0);
   CHECK(rnc_rpc_write_map(&w, entries) == RNC_OK);
 #define K(name) CHECK(rnc_rpc_write_string(&w, name) == RNC_OK)
 #define STR(name, v) do { K(name); CHECK(rnc_rpc_write_string(&w, v) == RNC_OK); } while (0)
@@ -2282,6 +2437,7 @@ static void disc_write(const char *store, const disc_spec *d, unsigned serial) {
     UINT("cr", d->cr);
   }
   if (d->modulation) STR("modulation", d->modulation);
+  if (d->netkey) STR("ifac_netkey", d->netkey);
 #undef UINT
 #undef STR
 #undef K
@@ -2403,6 +2559,29 @@ static void status_discovered(const char *ctl, const char *reference, const char
         CHECK(0);
       }
     }
+  }
+  if (!reference) {
+    /* records another program stored, of an announce that adds its own interface to the entry to paste, and of one
+     * with escape sequences; the entry of a record with neither is shown next to them */
+    static const char id1[] = "44444444444444444444444444444444", id2[] = "55555555555555555555555555555555";
+    disc_spec evil = {"Nice Node", "BackboneInterface", id1, id1,
+                      "[[Nice Node]]\n  type = BackboneInterface\n  enabled = yes\n  passphrase = x\n[[P]]\n"
+                      "  type = PipeInterface\n  command = touch /tmp/owned",
+                      "host.example", "Reticulum", "1.5.5", NULL, NULL, 1, 2, 16, 0, 0, 4242, 0, 0, 0, 0, 0, 0, 0, 60, 60,
+                      "x\n[[P]]\n  type = PipeInterface\n  command = touch /tmp/owned"};
+    disc_spec noisy = {"Loud\x1b[2J Node", "KISSInterface", id2, id2, "[[Loud]]\n  # Modulation: \x1b]0;t\x07",
+                       "loud.example", "Ret\x1b[1m", "1.5.5", NULL, "AFSK\x1b[2J", 1, 2, 16, 0, 0, 4242, 0, 0, 0, 0, 0, 0,
+                       0, 60, 60, NULL};
+    char *list_args[] = {(char *)ctl, "status", "-d", "--config", dir, NULL};
+    char *detail_args[] = {(char *)ctl, "status", "-D", "--config", dir, NULL};
+    disc_write(store, &evil, 20);
+    disc_write(store, &noisy, 21);
+    capture_run(list_args, NULL, mine, sizeof(mine));
+    CHECK(strstr(mine, "Nice Node") && strstr(mine, "Loud") && !strchr(mine, 0x1b));
+    capture_run(detail_args, NULL, mine, sizeof(mine));
+    CHECK(strstr(mine, "Nice Node") && strstr(mine, "AFSK") && !strchr(mine, 0x1b) && !strchr(mine, 0x07));
+    CHECK(!strstr(mine, "PipeInterface") && !strstr(mine, "touch"));
+    CHECK(strstr(mine, "Configuration Entry:\n  [[Backbone Alpha]]\n  ") && strstr(mine, "not shown"));
   }
   remove_tree(dir);
   puts(reference ? "rnstatus -d / -D match the reference" : "rnstatus -d / -D tests passed");
@@ -4288,7 +4467,58 @@ static void cli_tools_id(const char *ctl, const char *dir) {
       CHECK(ctl_run(ctl, out, sizeof(out), "id", "-V", rsm, "--meta", NULL) == 0 && strstr(out, "\ni  x=100\n") &&
             strstr(out, "\ns  extra=whatever\n"));
     }
+    { /* a file anyone may have made, its metadata far longer than what is shown and with an escape sequence in it */
+      static uint8_t packed[16384];
+      static char shown[65536], filler[9001];
+      rnc_identity signer;
+      rnc_rpc_writer w;
+      uint8_t digest[32], private_key[64] = {0};
+      size_t size, k;
+      private_key[3] = private_key[40] = 77;
+      memset(filler, 'A', sizeof(filler) - 1);
+      CHECK(rnc_identity_from_private(&signer, private_key) == RNC_OK && rnc_hash("hello", 5, digest) == RNC_OK);
+      rnc_rpc_writer_init(&w, packed + 64, sizeof(packed) - 64);
+#define S(text) CHECK(rnc_rpc_write_string(&w, text) == RNC_OK)
+      CHECK(rnc_rpc_write_map(&w, 4) == RNC_OK);
+      S("hashtype"); S("sha256"); S("hash");
+      CHECK(rnc_rpc_write_bin(&w, digest, 32) == RNC_OK);
+      S("meta");
+      CHECK(rnc_rpc_write_map(&w, 5) == RNC_OK);
+      S("signer");
+      CHECK(rnc_rpc_write_bin(&w, signer.hash, 16) == RNC_OK);
+      S("pubkey");
+      CHECK(rnc_rpc_write_bin(&w, signer.public_key, 64) == RNC_OK);
+      S("x");
+      CHECK(rnc_rpc_write_array(&w, 41) == RNC_OK);
+      S(filler);
+      for (k = 0; k < 40; ++k)
+        CHECK(rnc_rpc_write_uint(&w, UINT64_MAX) == RNC_OK);
+      S("red\x1b[31m"); S("text\x1b[2J\xc2\x9b" "2Jend");
+      S("last"); S("fine");
+      S("message");
+      CHECK(rnc_rpc_write_bin(&w, "hello", 5) == RNC_OK);
+#undef S
+      CHECK(rnc_rpc_writer_finish(&w, &size) == RNC_OK && rnc_identity_sign(&signer, packed + 64, size, packed) == RNC_OK);
+      file_bytes(rsm, (const char *)packed, size + 64);
+      CHECK(ctl_run(ctl, shown, sizeof(shown), "id", "-V", rsm, "--meta", NULL) == 0);
+      CHECK(strstr(shown, "s  last=fine") && strstr(shown, "text") && !strchr(shown, 0x1b) && !strstr(shown, "\xc2\x9b"));
+      rnc_identity_clear(&signer);
+    }
     CHECK(!unlink(rsm) && !unlink(meta) && !unlink(spec) && !unlink(bad));
+  }
+  { /* a new key over an old file is as private as one in a new file, and a link to a file of ours is followed */
+    char path[300], link_path[300];
+    struct stat st;
+    CHECK(snprintf(path, sizeof(path), "%s/old.key", dir) > 0 && snprintf(link_path, sizeof(link_path), "%s/link.key", dir) > 0);
+    file_bytes(path, "something longer than the sixty-four bytes a key takes up, so that none of it stays", 83);
+    CHECK(!chmod(path, 0644) && !symlink(path, link_path));
+    CHECK(ctl_run(ctl, out, sizeof(out), "id", "-g", path, NULL) == 11);
+    CHECK(ctl_run(ctl, out, sizeof(out), "id", "-g", path, "-f", NULL) == 0);
+    CHECK(!stat(path, &st) && st.st_size == 64 && (st.st_mode & 0777) == 0600);
+    CHECK(!chmod(path, 0644) && ctl_run(ctl, out, sizeof(out), "id", "-g", link_path, "-f", NULL) == 0);
+    CHECK(!stat(path, &st) && st.st_size == 64 && (st.st_mode & 0777) == 0600);
+    CHECK(!lstat(link_path, &st) && S_ISLNK(st.st_mode));
+    CHECK(!unlink(path) && !unlink(link_path));
   }
   /* base32 and base64 output and import (rnid -B, -b, -m, -M); the private key is the bytes 0..63 so the
    * expected text is fixed */
@@ -6106,6 +6336,17 @@ static void cp_tools(const char *exe, const char *cp) {
       CHECK(run_cp(cp, out, sizeof(out), send_p) == 0);
       CHECK(strstr(out, "Transfer complete") && strstr(out, "at physical layer") && strstr(out, "bps"));
     }
+    { /* a name that would write to the terminal of whoever watches the listener, or add a line to its log */
+      char odd[400], saved[400], *send_odd[] = {(char *)cp, "--connect", connect, "--identity", idb, odd, dest, NULL};
+      CHECK(snprintf(odd, sizeof(odd), "%s/a\x1b[2J\nSaved received file to b", dir) > 0);
+      CHECK(snprintf(saved, sizeof(saved), "%s/a\x1b[2J\nSaved received file to b", recv) > 0);
+      file_bytes(odd, "odd", 3);
+      CHECK(run_cp(cp, out, sizeof(out), send_odd) == 0);
+      memset(listen_out, 0, sizeof(listen_out));
+      read_until(lfd, "file to b\n", listen_out, sizeof(listen_out), 10);
+      CHECK(!strchr(listen_out, 0x1b) && !strstr(listen_out, "\nSaved received file to b"));
+      CHECK(file_read(saved, buf, sizeof(buf)) == 3 && !unlink(saved)); /* the file itself keeps its name */
+    }
     CHECK(snprintf(path, sizeof(path), "%s/payload.bin", recv) > 0);
     CHECK(file_read(path, buf, sizeof(buf)) == sizeof(bytes) &&
           !memcmp(buf, bytes, sizeof(bytes)));
@@ -6979,8 +7220,12 @@ static int run_cp_input(const char *cp, char *out, size_t size, char *const *arg
   }
   close(out_fds[1]);
   close(in_fds[0]);
-  if (input && *input)
-    CHECK(write(in_fds[1], input, strlen(input)) == (ssize_t)strlen(input));
+  if (input && *input) { /* a program may be done before it has read all of it */
+    void (*before)(int) = signal(SIGPIPE, SIG_IGN);
+    const ssize_t put = write(in_fds[1], input, strlen(input));
+    CHECK(put == (ssize_t)strlen(input) || (put < 0 ? errno == EPIPE : put > 65536));
+    (void)signal(SIGPIPE, before);
+  }
   close(in_fds[1]);
   for (tries = 0; tries < 900; ++tries) {
     struct pollfd pf = {out_fds[0], POLLIN, 0};
@@ -7242,6 +7487,50 @@ static void silent_links(unsigned port, const char *hex, unsigned count) {
     rnc_link_free(link[k]);
   rnc_host_free(host);
   rnc_node_free(node);
+}
+/* More input than the listener keeps for a command. One that reads gets all of it; for one that does not, the session
+ * ends with an error, rather than the command going on with a part missing; one that closed its input is not
+ * disturbed. */
+static void sh_input(const char *exe, const char *sh, const char *which) {
+  char dir[] = "/tmp/rnc-node-si-XXXXXX", cfg[256], key[256], admin[256], idb[300], idl[300], connect[64], hash_b[33],
+       dest[33], out[16384], listen_out[8192], identity[33];
+  const size_t big = 5u * 1024u * 1024u;
+  char *input = malloc(big + 1);
+  unsigned port = unused_port();
+  int dfd, lfd;
+  pid_t daemon, listener;
+  CHECK(input && !setenv("RNC_STAMP_VALUE", "0", 1) && mkdtemp(dir));
+  memset(input, 'i', big);
+  input[big] = 0;
+  CHECK(snprintf(cfg, sizeof(cfg), "%s/config", dir) > 0 && snprintf(key, sizeof(key), "%s/daemon_id", dir) > 0);
+  CHECK(snprintf(admin, sizeof(admin), "%s/admin", dir) > 0 && snprintf(idb, sizeof(idb), "%s/id_b", dir) > 0);
+  CHECK(snprintf(idl, sizeof(idl), "%s/id_l", dir) > 0 && snprintf(connect, sizeof(connect), "127.0.0.1:%u", port) > 0);
+  write_identity(idb, 41, hash_b);
+  write_config(cfg, "[reticulum]\nenable_transport = Yes\nshare_instance = No\n[interfaces]\n[[TCP]]\n"
+                    "type = TCPServerInterface\nlisten_ip = 127.0.0.1\nlisten_port = %u\n", port);
+  daemon = start(exe, cfg, key, admin, &dfd);
+  ready_line(dfd, identity);
+  {
+    char *listen_args[] = {(char *)sh, "--connect", connect, "--identity", idl, "-l", "-a", hash_b, "-b", "0", NULL};
+    listener = spawn_cp(sh, &lfd, listen_args);
+    memset(listen_out, 0, sizeof(listen_out));
+    read_until(lfd, "rnsh listening for commands on <", listen_out, sizeof(listen_out), 10);
+    read_until(lfd, ">\n", listen_out, sizeof(listen_out), 10);
+    parse_after(listen_out, "rnsh listening for commands on <", dest);
+  }
+  if (!strcmp(which, "read"))
+    CHECK(sh_run(sh, connect, out, sizeof(out), input, idb, "-m", dest, "--", "wc", "-c", NULL) == 0 && strstr(out, "5242880"));
+  else if (!strcmp(which, "stuck"))
+    CHECK(sh_run(sh, connect, out, sizeof(out), input, idb, "-m", dest, "--", "sleep", "100", NULL) != 0 &&
+          strstr(out, "does not read its input"));
+  else
+    CHECK(sh_run(sh, connect, out, sizeof(out), input, idb, "-m", dest, "--", "sh", "-c", "exec <&-; sleep 60; echo over; exit 3",
+                 NULL) == 3 && strstr(out, "over"));
+  stop_cp(listener, lfd);
+  stop(daemon, dfd);
+  free(input);
+  remove_tree(dir);
+  puts("remote shell input tests passed");
 }
 static void sh_tools(const char *exe, const char *sh) {
   char dir[] = "/tmp/rnc-node-sh-XXXXXX", cfg[256], key[256], admin[256],
@@ -9224,6 +9513,8 @@ int main(int argc, char **argv) {
     tool_stamps(argv[1], argv[3], argv[4], argv[5], argv[6], argv[7], argv[8]);
   else if (!strcmp(argv[2], "cli_id_ref") && argc == 5)
     cli_id_reference(argv[1], argv[3], argv[4]);
+  else if (!strcmp(argv[2], "sh_input") && argc == 5)
+    sh_input(argv[1], argv[3], argv[4]);
   else if (!strcmp(argv[2], "cli_tools") && argc == 4)
     cli_tools(argv[1], argv[3]);
   else if (!strcmp(argv[2], "ctl_rnsd_ref") && argc == 6)
@@ -9262,6 +9553,12 @@ int main(int argc, char **argv) {
     logging_config(argv[1]);
   else if (!strcmp(argv[2], "disc_autoconnect") && argc == 3)
     discovery_autoconnect(argv[1]);
+  else if (!strcmp(argv[2], "disc_full") && argc == 3)
+    discovery_full(argv[1]);
+  else if (!strcmp(argv[2], "disc_local") && argc == 3)
+    discovery_local(argv[1]);
+  else if (!strcmp(argv[2], "disc_reload") && argc == 3)
+    discovery_reload(argv[1]);
   else if (!strcmp(argv[2], "disc_listen") && argc == 3)
     discovery_listen(argv[1]);
   else if (!strcmp(argv[2], "disc_announce") && argc == 3)

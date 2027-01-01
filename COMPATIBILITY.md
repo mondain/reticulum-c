@@ -1510,6 +1510,23 @@ short connections against a daemon) and `reticulum_node_process_status_options_r
   once. The reference remembers up to a million packets and keeps them over a restart; here it is the last 1024
   delivered (64 on the boards), and a restart forgets them. Packets for a group are not filtered, as in the
   reference, so an application that must not act twice on one has to check that itself.
+- Text in interface announcements. An announcement whose implementation name, version, address, modulation, network
+  name or passphrase holds a control character (the tab is allowed) or a Unicode line separator is dropped, and so is
+  a stored record with one. The reference takes them, and a line break then adds lines to the configuration entry it
+  shows for pasting. Control characters in the interface's name are removed. `reticulum-c-ctl status -D` does not
+  show the configuration entry of such a record when another program stored it.
+- The list of discovered interfaces holds 256 (the reference has no limit). A new one takes the place of an entry
+  that is out of date, else of one never heard again, else of one of the network with the most entries; among equals
+  the one not heard for the longest time goes.
+- Automatic connections to discovered interfaces skip every address of this machine itself (127.0.0.0/8, 0.0.0.0/8,
+  `::1`, `::`, their IPv4-mapped forms, `localhost`) unless `autoconnect_allow_local` is set; the reference skips
+  127.0.0.1 and 0.0.0.0. A name that the name server resolves to such an address is not recognised.
+- Text from others on the terminal. File names in the `rncp` listener's messages, the metadata of a signature
+  (`id -V --meta`), discovered interfaces and, on a terminal, a signed message are shown with a question mark in
+  place of each control character. Files keep their names, and a message sent to a file or a program is unchanged.
+- `id -g FILE -f` sets the mode of an existing file to 0600 and refuses a file that belongs to another user.
+- `rnsh`: input that the command does not read is kept up to 4 MiB; more ends the session with an error. The
+  reference keeps any amount.
 - Not provided: the reference's SQLite storage (this implementation keeps its own
   state files), and its path table culling and sharding, which manage tables far
   larger than this node's fixed one.

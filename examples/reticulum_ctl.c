@@ -23,6 +23,7 @@
 #include "msgpack_tree.h"
 #include "rnid_b256.h"
 #include "rsg_meta.h"
+#include "safe_text.h"
 #include "tool_stamps.h"
 #include <reticulum_c/rnc.h>
 #include <reticulum_c/rnc_host.h>
@@ -137,8 +138,10 @@ static void json_string(const uint8_t *s, size_t n) {
   for (i = 0; i < n; ++i) {
     if (s[i] == '"' || s[i] == '\\')
       printf("\\%c", s[i]);
-    else if (s[i] < 0x20)
+    else if (s[i] < 0x20 || s[i] == 0x7f)
       printf("\\u%04x", s[i]);
+    else if (s[i] == 0xc2 && i + 1 < n && s[i + 1] >= 0x80 && s[i + 1] <= 0x9f)
+      printf("\\u%04x", s[++i]);
     else
       putchar(s[i]);
   }
@@ -1894,8 +1897,8 @@ static void disc_name(const val *v, char *out, size_t cap) {
     return;
   }
   for (i = 0; i < v->n && n < sizeof(tmp) - 1; ++i)
-    if (v->p[i] < 128)
-      tmp[n++] = (char)v->p[i];
+    if (v->p[i] < 128 && (isspace(v->p[i]) || isprint(v->p[i])))
+      tmp[n++] = isspace(v->p[i]) ? ' ' : (char)v->p[i];
   tmp[n] = 0;
   while (n && isspace((unsigned char)tmp[n - 1]))
     tmp[--n] = 0;
@@ -2082,7 +2085,25 @@ static void disc_str(const val *v, char *out, size_t cap) {
   }
   n = v->n < cap - 1 ? v->n : cap - 1;
   memcpy(out, v->p, n);
-  out[n] = 0;
+  out[safe_bytes(out, n, 0)] = 0;
+}
+/* Whether the entry to paste holds only what it seems to: a text with a line break in it, as an announcement may
+ * carry, would have added settings or whole interfaces. */
+static int disc_entry_ok(const val *record) {
+  static const char *const texts[] = {"name", "reachable_on", "ifac_netname", "ifac_netkey", "modulation"};
+  size_t i, k;
+  for (i = 0; i < sizeof(texts) / sizeof(*texts); ++i) {
+    const val *v = map_get(record, texts[i]);
+    if (!v || v->type != V_STR)
+      continue;
+    for (k = 0; k < v->n;) {
+      int shown;
+      k += safe_char(v->p + k, v->n - k, &shown);
+      if (!shown)
+        return 0;
+    }
+  }
+  return 1;
 }
 static void disc_thousands(uint64_t v, char *out, size_t cap) {
   char raw[32];
@@ -2162,7 +2183,7 @@ static int discovered_listing(const char *dir, const char *filter, int details, 
       const val *tid = map_get(r, "transport_id"), *nid = map_get(r, "network_id"), *lx = map_get(r, "operator_lxmf_address");
       const val *hops = map_get(r, "hops"), *tr = map_get(r, "transport"), *cfg = map_get(r, "config_entry");
       const val *f;
-      char line[256], num[48];
+      char line[256], num[48], *cfg_text;
       disc_pretty(found_ago, tmp, sizeof(tmp));
       (void)snprintf(disc_text, sizeof(disc_text), "%s ago", tmp);
       disc_pretty(heard_ago, tmp, sizeof(tmp));
@@ -2223,8 +2244,16 @@ static int discovered_listing(const char *dir, const char *filter, int details, 
       if ((f = map_get(r, "port")) != NULL)
         printf("Port         : %llu\n", (unsigned long long)as_uint(f));
       printf("\nConfiguration Entry:\n");
-      if (cfg && cfg->type == V_STR) {
-        const char *at = (const char *)cfg->p, *end = at + cfg->n;
+      if (cfg && cfg->type == V_STR && !disc_entry_ok(r))
+        puts("  (not shown: the announcement contains control characters)");
+      else if (cfg && cfg->type == V_STR) {
+        const char *at, *end;
+        cfg_text = malloc(cfg->n + 1);
+        if (!cfg_text)
+          break;
+        memcpy(cfg_text, cfg->p, cfg->n);
+        at = cfg_text;
+        end = at + safe_bytes(cfg_text, cfg->n, 1);
         while (at <= end) {
           const char *nl = memchr(at, '\n', (size_t)(end - at));
           size_t len = nl ? (size_t)(nl - at) : (size_t)(end - at);
@@ -2233,6 +2262,7 @@ static int discovered_listing(const char *dir, const char *filter, int details, 
             break;
           at = nl + 1;
         }
+        free(cfg_text);
       }
     } else {
       double diff = now - list[k].heard;
@@ -2331,6 +2361,24 @@ static int write_private_file(const char *path, const uint8_t *data, size_t size
     return errno == EEXIST ? RC_FILE_EXISTS : RC_WRITE_ERROR;
   ok = write_all(fd, data, size);
   close(fd);
+  return ok ? RC_OK : RC_WRITE_ERROR;
+}
+/* A private key: nobody else may be able to read it, also when it goes into a file that is there already. */
+static int write_key_file(const char *path, const uint8_t *key, size_t size, int force) {
+  struct stat st;
+  int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC | (force ? 0 : O_EXCL), 0600), ok;
+  if (fd < 0)
+    return errno == EEXIST ? RC_FILE_EXISTS : RC_WRITE_ERROR;
+  ok = !fstat(fd, &st);
+  if (ok && !S_ISCHR(st.st_mode) && st.st_uid != geteuid()) {
+    fprintf(stderr, "The file %s belongs to another user, not writing a private key to it\n", path);
+    ok = 0;
+  }
+  if (ok && S_ISREG(st.st_mode))
+    ok = !fchmod(fd, 0600) && !ftruncate(fd, 0);
+  ok = ok && write_all(fd, key, size);
+  if (close(fd))
+    ok = 0;
   return ok ? RC_OK : RC_WRITE_ERROR;
 }
 /* Text forms of a key, as rnid writes them: hex, base32 (RFC 4648 with padding) or URL-safe base64. */
@@ -2600,7 +2648,7 @@ static void py_repr_string(const uint8_t *s, size_t n, char *out, size_t *o, siz
     out[(*o)++] = 'b';
   if (*o < cap)
     out[(*o)++] = quote;
-  for (i = 0; i < n && *o + 5 < cap; ++i) {
+  for (i = 0; i < n && *o + 8 < cap; ++i) {
     unsigned char c = s[i];
     if (c == (unsigned char)quote || c == '\\') {
       out[(*o)++] = '\\';
@@ -2616,6 +2664,8 @@ static void py_repr_string(const uint8_t *s, size_t n, char *out, size_t *o, siz
       out[(*o)++] = 't';
     } else if (c < 0x20 || c == 0x7f || (bytes && c >= 0x80)) {
       *o += (size_t)snprintf(out + *o, cap - *o, "\\x%02x", c);
+    } else if (c == 0xc2 && i + 1 < n && s[i + 1] >= 0x80 && s[i + 1] <= 0x9f) {
+      *o += (size_t)snprintf(out + *o, cap - *o, "\\x%02x", s[++i]);
     } else
       out[(*o)++] = (char)c;
   }
@@ -2682,54 +2732,57 @@ static void py_float_repr(double v, char *out, size_t cap) {
       (void)snprintf(o, left, "%.*s.%s", decpt, digits, digits + decpt);
   }
 }
+/* Adds as much of the text as fits; what is cut off stays cut off. */
+static void repr_add(char *out, size_t *o, size_t cap, const char *text) {
+  while (*text && *o + 1 < cap)
+    out[(*o)++] = *text++;
+}
 /* repr() of a decoded value, for elements of lists and dicts. */
 static void py_repr(const val *v, char *out, size_t *o, size_t cap) {
   size_t i;
   char num[48];
   switch (v->type) {
   case V_NIL:
-    *o += (size_t)snprintf(out + *o, cap - *o, "None");
+    repr_add(out, o, cap, "None");
     break;
   case V_BOOL:
-    *o += (size_t)snprintf(out + *o, cap - *o, v->u ? "True" : "False");
+    repr_add(out, o, cap, v->u ? "True" : "False");
     break;
   case V_INT:
-    *o += (size_t)snprintf(out + *o, cap - *o, "%lld", (long long)v->i);
+    (void)snprintf(num, sizeof(num), "%lld", (long long)v->i);
+    repr_add(out, o, cap, num);
     break;
   case V_UINT:
-    *o += (size_t)snprintf(out + *o, cap - *o, "%llu", (unsigned long long)v->u);
+    (void)snprintf(num, sizeof(num), "%llu", (unsigned long long)v->u);
+    repr_add(out, o, cap, num);
     break;
   case V_REAL:
     py_float_repr(v->d, num, sizeof(num));
-    *o += (size_t)snprintf(out + *o, cap - *o, "%s", num);
+    repr_add(out, o, cap, num);
     break;
   case V_STR:
   case V_BIN:
     py_repr_string(v->p, v->n, out, o, cap, v->type == V_BIN);
     break;
   case V_ARR:
-    if (*o < cap)
-      out[(*o)++] = '[';
+    repr_add(out, o, cap, "[");
     for (i = 0; i < v->n; ++i) {
       if (i)
-        *o += (size_t)snprintf(out + *o, cap - *o, ", ");
+        repr_add(out, o, cap, ", ");
       py_repr(&v->kids[i], out, o, cap);
     }
-    if (*o < cap)
-      out[(*o)++] = ']';
+    repr_add(out, o, cap, "]");
     break;
   case V_MAP:
-    if (*o < cap)
-      out[(*o)++] = '{';
+    repr_add(out, o, cap, "{");
     for (i = 0; i < v->n; ++i) {
       if (i)
-        *o += (size_t)snprintf(out + *o, cap - *o, ", ");
+        repr_add(out, o, cap, ", ");
       py_repr(&v->kids[2 * i], out, o, cap);
-      *o += (size_t)snprintf(out + *o, cap - *o, ": ");
+      repr_add(out, o, cap, ": ");
       py_repr(&v->kids[2 * i + 1], out, o, cap);
     }
-    if (*o < cap)
-      out[(*o)++] = '}';
+    repr_add(out, o, cap, "}");
     break;
   }
   if (*o >= cap)
@@ -2748,18 +2801,22 @@ static void show_meta_entry(const val *entry, const uint8_t *key, size_t key_len
   char etype = 'u';
   const char *t;
   size_t left;
+  char name[400];
   if (level > 30)
     return;
+  key_len = key_len < sizeof(name) ? key_len : sizeof(name);
+  memcpy(name, key, key_len);
+  key_len = safe_bytes(name, key_len, 0); /* the signer chose the names and the texts, whoever that is */
   memset(indent, ' ', (size_t)level * 2 < sizeof(indent) ? (size_t)level * 2 : sizeof(indent) - 1);
   indent[(size_t)level * 2 < sizeof(indent) ? (size_t)level * 2 : sizeof(indent) - 1] = 0;
   if (entry->type == V_MAP) {
-    printf("d%s%.*s:\n", indent, (int)key_len, (const char *)key);
+    printf("d%s%.*s:\n", indent, (int)key_len, name);
     for (i = 0; i < entry->n; ++i)
       if (entry->kids[2 * i].type == V_STR)
         show_meta_entry(&entry->kids[2 * i + 1], entry->kids[2 * i].p, entry->kids[2 * i].n, level + 1);
     return;
   }
-  if (entry->type == V_NIL && key_len == 4 && !memcmp(key, "note", 4))
+  if (entry->type == V_NIL && key_len == 4 && !memcmp(name, "note", 4))
     return; /* the reference skips an empty "note" */
   switch (entry->type) {
   case V_STR:
@@ -2794,13 +2851,17 @@ static void show_meta_entry(const val *entry, const uint8_t *key, size_t key_len
     text[o] = 0;
   } else
     py_repr(entry, text, &o, sizeof(text));
-  (void)snprintf(lead, sizeof(lead), "%c%s%.*s=", etype, indent, (int)key_len, (const char *)key);
+  (void)snprintf(lead, sizeof(lead), "%c%s%.*s=", etype, indent, (int)key_len, name);
   lead_chars = utf8_chars(lead, strlen(lead));
+  text[safe_bytes(text, strlen(text), 1)] = 0;
   t = text;
   left = strlen(text);
   for (i = 0;; ++i) { /* 64 characters per row */
     size_t chars = 0, bytes = 0;
-    while (bytes < left && chars < 64) {
+    const int broken = left && t[0] == '\n' && i; /* a line of the text itself: below the others, never at the margin */
+    if (broken)
+      ++t, --left;
+    while (bytes < left && chars < 64 && t[bytes] != '\n') {
       ++bytes;
       while (bytes < left && ((unsigned char)t[bytes] & 0xc0) == 0x80)
         ++bytes;
@@ -2877,7 +2938,17 @@ static int validate_message(const rnc_identity *id, const uint8_t *signer_hash, 
     printf("\nSignature is valid, the message was signed by <%s>\n\nMessage\n=======\n\n", label);
   } else
     printf("\nSignature is valid, the following message was signed by <%s>:\n\n", label);
-  fwrite(message, 1, message_size, stdout);
+  if (isatty(STDOUT_FILENO)) { /* anyone can sign a message; only a file or a program gets it byte for byte */
+    char *shown = malloc(message_size ? message_size : 1);
+    if (!shown) {
+      free(rsg);
+      return RC_UNKNOWN_ERROR;
+    }
+    memcpy(shown, message, message_size);
+    fwrite(shown, 1, safe_bytes(shown, message_size, 1), stdout);
+    free(shown);
+  } else
+    fwrite(message, 1, message_size, stdout);
   putchar('\n');
   free(rsg);
   return RC_OK;
@@ -3250,7 +3321,7 @@ static int cmd_id(int argc, char **argv) {
     rc = rnc_identity_generate(&id, random_bytes, NULL);
     if (rc != RNC_OK)
       return RC_UNKNOWN_ERROR;
-    rc = write_private_file(generate, id.private_key, 64, force);
+    rc = write_key_file(generate, id.private_key, 64, force);
     if (rc == RC_FILE_EXISTS)
       fprintf(stderr, "The file %s already exists, not overwriting\n", generate);
     else if (rc == RC_OK) {

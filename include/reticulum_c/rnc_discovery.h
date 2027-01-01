@@ -76,7 +76,8 @@ rnc_result rnc_discovery_parse(const uint8_t *app_data, size_t size,
 int rnc_discovery_is_ip_address(const char *text);
 int rnc_discovery_is_hostname(const char *text);
 /* ASCII only, runs of spaces folded, leading characters up to the first
- * letter/digit and trailing ones after the last letter/digit or ')' removed. */
+ * letter/digit and trailing ones after the last letter/digit or ')' removed. Control characters are removed too;
+ * a tab or line break becomes a space. */
 void rnc_discovery_sanitize_name(const char *name, char *out, size_t capacity);
 /* SHA256 of "<transport id hex><name>": identifies a discovered interface. */
 rnc_result rnc_discovery_hash(const rnc_discovery_info *info, uint8_t hash[32]);
