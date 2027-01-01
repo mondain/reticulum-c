@@ -1896,6 +1896,7 @@ typedef struct slow_rig {
   int healthy, sink; /* sink: the far end of a UDP interface with a low bit rate */
   uint64_t marks, asked;
   uint64_t broadcasts;
+  int at_once;   /* nothing for the healthy connection may have to wait, see slow_run */
   unsigned late; /* times that something for the healthy connection had to wait */
   rnc_packet far; /* a destination whose path leads over the slow interface */
   /* what the sink received: the packets by their first data byte, and the announces */
@@ -1963,9 +1964,15 @@ static void slow_run(slow_rig *s, unsigned ms) {
       bp_step(&s->b, 2);
       bp_drain_events(&s->b);
     }
-    while ((got = read(s->healthy, buf, sizeof(buf))) > 0)
-      for (j = 0; j < got; ++j)
-        s->marks += buf[j] == 0x7e;
+    do {
+      struct pollfd arrives = {s->healthy, POLLIN, 0};
+      while ((got = read(s->healthy, buf, sizeof(buf))) > 0)
+        for (j = 0; j < got; ++j)
+          s->marks += buf[j] == 0x7e;
+      /* what the host has written may take a moment to arrive (macOS); its own clock stands still meanwhile */
+      if (!s->at_once || s->late || s->marks / 2u >= s->asked + s->broadcasts || poll(&arrives, 1, 100) <= 0)
+        break;
+    } while (1);
     s->late += s->marks / 2u < s->asked + s->broadcasts;
     slow_sink_read(s);
   }
@@ -2011,10 +2018,12 @@ static void slow_flood(slow_rig *s, unsigned seconds, unsigned percent) {
   uint64_t marks = s->marks, asked = s->asked, got, due;
   unsigned i, late = s->late;
   rnc_host_status st;
+  s->at_once = percent == 100u;
   for (i = 0; i < seconds * 5u; ++i) {
     slow_broadcast(s, i);
     slow_run(s, 200);
   }
+  s->at_once = 0;
   got = (s->marks - marks) / 2u;
   due = s->asked - asked + seconds * 5u;
   if (got * 100u < due * percent)
