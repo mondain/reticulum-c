@@ -432,6 +432,104 @@ static void remember(rnc_node *n, const uint8_t hash[32], uint64_t now) {
   memcpy(h->hash, hash, 32);
   h->expiry = after(now, PACKET_LIFETIME);
 }
+/* Full tables. The reference's tables have no fixed size, these do, and a packet that finds one full must not be
+ * refused: the host holds a refused packet and stops reading its interface, so a neighbour that fills a table would
+ * stop the node. The neighbour that holds the most entries gives one up, so a flood displaces its own entries and
+ * not those of the others; the node's own entries are not given up for a neighbour's.
+ *
+ * The interface with the most entries in from[], where 0 stands for an entry that stays. `ingress`, where the
+ * packet came in, wins a tie: two busy neighbours do not take places from each other in turn. */
+static uint32_t most_held(const rnc_node *n, const uint32_t *from, size_t size, uint32_t ingress) {
+  uint32_t holder = ingress;
+  size_t i, k, most = 0;
+  for (k = 0; k < size; k++)
+    most += ingress && from[k] == ingress;
+  for (i = 0; i < RNC_NODE_INTERFACES; i++) {
+    uint32_t id = n->interfaces[i].id;
+    size_t held = 0;
+    for (k = 0; k < size; k++)
+      held += id && from[k] == id;
+    if (held > most) {
+      most = held;
+      holder = id;
+    }
+  }
+  return most ? holder : 0;
+}
+/* A place for the return path of a packet from `ingress` (0: the node's own); NULL when all are the node's own. */
+static node_reverse *reverse_place(rnc_node *n, uint32_t ingress, uint64_t now) {
+  uint32_t from[RNC_NODE_REVERSE], holder;
+  node_reverse *oldest = NULL;
+  size_t i;
+  for (i = 0; i < RNC_NODE_REVERSE; i++) {
+    if (!n->reverse[i].used || n->reverse[i].expiry <= now)
+      return &n->reverse[i];
+    from[i] = n->reverse[i].in;
+  }
+  holder = most_held(n, from, RNC_NODE_REVERSE, ingress);
+  for (i = 0; holder && i < RNC_NODE_REVERSE; i++)
+    if (from[i] == holder && (!oldest || n->reverse[i].expiry < oldest->expiry))
+      oldest = &n->reverse[i];
+  return oldest;
+}
+/* A place for a link from `ingress` (0: one of the node's own, which takes any relayed link's place). A link that
+ * was not accepted yet goes first, then the one unused longest; but a neighbour does not get a new link at the
+ * expense of an open one of its own, and then there is none. */
+static node_link *link_place(rnc_node *n, uint32_t ingress, uint64_t now) {
+  uint32_t from[RNC_NODE_LINKS], holder;
+  node_link *best = NULL;
+  size_t i;
+  for (i = 0; i < RNC_NODE_LINKS; i++) {
+    const node_link *l = &n->links[i];
+    if (!l->used || (!l->local && l->expiry <= now))
+      return &n->links[i];
+    from[i] = l->local ? 0 : l->in;
+  }
+  holder = most_held(n, from, RNC_NODE_LINKS, ingress);
+  for (i = 0; holder && i < RNC_NODE_LINKS; i++) {
+    node_link *l = &n->links[i];
+    if (from[i] != holder || (l->active && holder == ingress))
+      continue;
+    if (!best || l->active < best->active || (l->active == best->active && l->expiry < best->expiry))
+      best = l;
+  }
+  return best;
+}
+/* What the node remembers of a path request whose entry made way, to know it when it comes round again. */
+static rnc_result request_mark(const uint8_t destination[16], const uint8_t *tag, size_t tag_size, uint8_t hash[32]) {
+  uint8_t material[32];
+  memcpy(material, destination, 16);
+  memcpy(material + 16, tag, tag_size);
+  return rnc_hash(material, 16 + tag_size, hash);
+}
+/* Keeps a new path request. In a full table an answered one goes first, then the oldest. All that an answered one
+ * is still needed for is to know it again, so without a place, or when it made way, its mark stands for it. */
+static void request_keep(rnc_node *n, const node_request *entry, uint64_t now) {
+  uint32_t from[RNC_NODE_REQUESTS], holder;
+  node_request *best = NULL;
+  const node_request *out;
+  uint8_t mark[32];
+  size_t i;
+  for (i = 0; i < RNC_NODE_REQUESTS; i++) {
+    if (!n->requests[i].used || n->requests[i].expiry <= now) {
+      n->requests[i] = *entry;
+      return;
+    }
+    from[i] = n->requests[i].ingress;
+  }
+  holder = most_held(n, from, RNC_NODE_REQUESTS, entry->ingress);
+  for (i = 0; i < RNC_NODE_REQUESTS; i++) {
+    node_request *q = &n->requests[i];
+    if (from[i] == holder &&
+        (!best || q->pending < best->pending || (q->pending == best->pending && q->expiry < best->expiry)))
+      best = q;
+  }
+  out = !best || best->pending > entry->pending ? entry : best;
+  if (request_mark(out->destination, out->tag, out->tag_size, mark) == RNC_OK)
+    remember(n, mark, now);
+  if (out != entry)
+    *best = *entry;
+}
 /* Gives up waiting entries that are farther away (more hops) than a new announce until `need`
  * slots are free, the farthest and then the newest first: the entries wait for an interface's
  * announce bandwidth, and a closer announce is worth more than a far one that has not gone out.
@@ -842,18 +940,18 @@ rnc_result rnc_node_poll(rnc_node *n, rnc_node_event *event) {
   return RNC_AGAIN;
 }
 rnc_result rnc_node_bind_link(rnc_node *n, const uint8_t id[16]) {
-  size_t i;
+  node_link *l;
   if (!n || !id)
     return RNC_INVALID;
   if (link_find(n, id))
     return RNC_STATE;
-  for (i = 0; i < RNC_NODE_LINKS; i++)
-    if (!n->links[i].used) {
-      n->links[i].used = n->links[i].local = n->links[i].active = 1;
-      memcpy(n->links[i].id, id, 16);
-      return RNC_OK;
-    }
-  return RNC_NO_SPACE;
+  l = link_place(n, 0, n->now);
+  if (!l)
+    return RNC_NO_SPACE;
+  memset(l, 0, sizeof(*l));
+  l->used = l->local = l->active = 1;
+  memcpy(l->id, id, 16);
+  return RNC_OK;
 }
 rnc_result rnc_node_bind_link_on(rnc_node *n, const uint8_t id[16],
                                  uint32_t iface) {
@@ -881,6 +979,12 @@ static uint64_t announce_time(const rnc_announce *a) {
   for (i = 5; i < 10; i++)
     t = (t << 8) | a->random_hash[i];
   return t;
+}
+/* A relayed announce carries a transport id, 16 bytes more than one fresh from its destination,
+ * and nothing is transmitted above 127 hops. */
+#define RELAYED_ANNOUNCE_MAX (RNC_MTU - 35u)
+static int announce_relayable(const rnc_packet *p) {
+  return p->data_size <= RELAYED_ANNOUNCE_MAX && p->hops <= 127;
 }
 static void relay_announce(rnc_node *n, rnc_packet *p) {
   p->flags = (uint8_t)((p->flags & 0x2fu) | 0x50u);
@@ -2070,8 +2174,7 @@ static rnc_result announced(rnc_node *n, uint32_t ingress, rnc_packet *p,
   node_route *route;
   node_route fresh = {0};
   uint64_t stamp;
-  size_t i, slot = RNC_NODE_ROUTES, answers = 0,
-            targets = relay_count(n, ingress);
+  size_t i, slot = RNC_NODE_ROUTES, targets = relay_count(n, ingress);
   uint8_t jitter[2];
   int update, stamped;
   double link_cost;
@@ -2140,11 +2243,6 @@ static rnc_result announced(rnc_node *n, uint32_t ingress, rnc_packet *p,
       targets = 0; /* the announce was already passed on */
     }
   }
-  for (i = 0; i < RNC_NODE_REQUESTS; i++)
-    if (n->requests[i].used && n->requests[i].pending &&
-        n->requests[i].expiry > now && n->requests[i].ingress != ingress &&
-        same(n->requests[i].destination, p->destination))
-      answers++;
   /* Transport.announce_prefilter: an announce for a known path that is no newer and takes nothing over is
    * discarded traffic, unless it answers a request or one of ours is waiting to be passed on. */
   if (route && !update && p->context != 11 && stamp <= route->route.announced_at &&
@@ -2152,21 +2250,12 @@ static rnc_result announced(rnc_node *n, uint32_t ingress, rnc_packet *p,
     interface(n, ingress)->filtered_announces++;
     n->input_class = RNC_INPUT_FILTERED | RNC_INPUT_HEARD;
   }
-  {
-    /* Learning a path does not depend on being able to pass the announce on (the reference learns it
-     * and only drops the rebroadcast when its queue is full). So when the queue has no room even after
-     * giving up farther entries, the route is still learned and the announce is simply not relayed. */
-    size_t need = answers + ((update && p->context == 0) ? targets : 0);
-    if (queue_free(n) < need && !queue_make_room(n, need, p->hops)) {
-      if (update && p->context == 0 && targets) {
-        targets = 0;
-        need = answers;
-      }
-      if (queue_free(n) < need)
-        return RNC_AGAIN;
-    }
-  }
-
+  /* Learning a path does not depend on being able to pass the announce on (the reference learns it
+   * and only drops the rebroadcast when its queue is full). So when the queue has no room even after
+   * giving up farther entries, the route is still learned and the announce is simply not relayed.
+   * The answers to pending requests below do not wait in that queue. */
+  if (update && p->context == 0 && !queue_make_room(n, targets, p->hops))
+    targets = 0;
   if (update) {
     if (route)
       slot = (size_t)(route - n->routes);
@@ -2178,11 +2267,11 @@ static rnc_result announced(rnc_node *n, uint32_t ingress, rnc_packet *p,
         }
     if (slot == RNC_NODE_ROUTES)
       slot = route_victim(n, ingress);
-    if (slot == RNC_NODE_ROUTES)
-      return RNC_AGAIN;
+    if (slot == RNC_NODE_ROUTES) { /* every route is worth more: the announce is dropped */
+      n->input_class = RNC_INPUT_FILTERED | RNC_INPUT_HEARD;
+      return RNC_OK;
+    }
     if (targets && p->context == 0) {
-      if (queue_free(n) < targets)
-        return RNC_AGAIN;
       r = n->random(n->random_context, jitter, 2);
       if (r != RNC_OK)
         return r;
@@ -2247,7 +2336,8 @@ static rnc_result requested(rnc_node *n, uint32_t ingress,
   node_route *route;
   rnc_packet reply;
   node_request entry = {0};
-  size_t i, slot = RNC_NODE_REQUESTS;
+  uint8_t mark[32];
+  size_t i;
   int pr_limited, filtered = 0;
   uint64_t due;
   rnc_result r;
@@ -2257,7 +2347,14 @@ static rnc_result requested(rnc_node *n, uint32_t ingress,
   /* Transport.path_request accepts exactly the legacy 32, the unstamped 48 and the stamped 64 byte forms */
   if (packet->data_size != 32 && packet->data_size != 48 && packet->data_size != 64)
     return RNC_PROTOCOL;
-  for (i = 0; i < RNC_NODE_REQUESTS; i++) {
+  r = request_mark(request.destination, request.tag, request.tag_size, mark);
+  if (r != RNC_OK)
+    return r;
+  if (duplicate(n, mark, now)) {
+    n->input_class = RNC_INPUT_FILTERED;
+    return RNC_OK;
+  }
+  for (i = 0; i < RNC_NODE_REQUESTS; i++)
     if (n->requests[i].used && n->requests[i].expiry > now &&
         same(n->requests[i].destination, request.destination) &&
         n->requests[i].tag_size == request.tag_size &&
@@ -2265,9 +2362,6 @@ static rnc_result requested(rnc_node *n, uint32_t ingress,
       n->input_class = RNC_INPUT_FILTERED;
       return RNC_OK;
     }
-    if (!n->requests[i].used || n->requests[i].expiry <= now)
-      slot = i;
-  }
   if (n->stamps.enabled && n->stamps.enforce_announces) {
     node_interface *in = interface(n, ingress);
     uint8_t material[32];
@@ -2313,11 +2407,7 @@ static rnc_result requested(rnc_node *n, uint32_t ingress,
     if (!search || (!in->local && (pr_limited || !n->transport)) || !relay_count(n, ingress))
       return RNC_OK;
   }
-  if (slot == RNC_NODE_REQUESTS)
-    return RNC_AGAIN;
   if (d || route) {
-    if (!queue_free(n))
-      return RNC_AGAIN;
     if (d) {
       r = destination_announce(n, d, unix_seconds, &reply);
       if (r != RNC_OK)
@@ -2325,6 +2415,9 @@ static rnc_result requested(rnc_node *n, uint32_t ingress,
     } else {
       if (request.has_transport &&
           same(route->route.next_hop, request.transport_id))
+        return RNC_OK;
+      /* learned at 128 hops, or oversize from a checkpoint of 0.10.0 or before: it cannot be sent on */
+      if (!announce_relayable(&route->packet))
         return RNC_OK;
       reply = route->packet;
       relay_announce(n, &reply);
@@ -2339,6 +2432,9 @@ static rnc_result requested(rnc_node *n, uint32_t ingress,
       if (interface(n, ingress)->mode == RNC_MODE_ROAMING)
         due = after(due, PATH_REQUEST_RG);
     }
+    /* the answer takes the place of a farther announce that waits; when there is none the request is dropped */
+    if (!queue_make_room(n, 1, reply.hops))
+      return RNC_OK;
     queue(n, ingress, &reply, due);
   } else {
     if (request.has_stamp && request.tag_size == 16) /* the extension we received goes on with the request */
@@ -2368,7 +2464,7 @@ static rnc_result requested(rnc_node *n, uint32_t ingress,
   memcpy(entry.destination, request.destination, 16);
   memcpy(entry.tag, request.tag, request.tag_size);
   entry.tag_size = request.tag_size;
-  n->requests[slot] = entry;
+  request_keep(n, &entry, now);
   return RNC_OK;
 }
 rnc_result rnc_node_request_path_ex(rnc_node *n, const uint8_t address[16],
@@ -2507,7 +2603,7 @@ static rnc_result forward(rnc_node *n, uint32_t ingress, rnc_packet *p,
                           uint64_t now) {
   node_route *route = route_find(n, p->destination, now);
   rnc_packet out = *p;
-  size_t i, slot;
+  size_t i;
   uint8_t id[16], hash[32];
   rnc_result r;
   unsigned type = p->flags & 3u;
@@ -2535,15 +2631,10 @@ static rnc_result forward(rnc_node *n, uint32_t ingress, rnc_packet *p,
       node_link *l = link_find(n, id);
       if (l)
         return RNC_OK;
-      slot = RNC_NODE_LINKS;
-      for (i = 0; i < RNC_NODE_LINKS; i++)
-        if (!n->links[i].used) {
-          slot = i;
-          break;
-        }
-      if (slot == RNC_NODE_LINKS)
-        return RNC_AGAIN;
-      l = &n->links[slot];
+      l = link_place(n, ingress, now);
+      if (!l) /* the request is dropped, and whoever sent it times out */
+        return RNC_OK;
+      memset(l, 0, sizeof(*l));
       l->used = 1;
       memcpy(l->id, id, 16);
       l->in = ingress;
@@ -2565,20 +2656,18 @@ static rnc_result forward(rnc_node *n, uint32_t ingress, rnc_packet *p,
         break;
       }
     if (!v) {
-      for (i = 0; i < RNC_NODE_REVERSE; i++)
-        if (!n->reverse[i].used || n->reverse[i].expiry <= now) {
-          v = &n->reverse[i];
-          break;
-        }
-      if (!v)
-        return RNC_AGAIN;
-      memset(v, 0, sizeof(*v));
-      v->used = 1;
-      memcpy(v->hash, hash, 32);
-      v->in = ingress;
-      v->out = route->route.interface_id;
-      v->signer = route->route.announce.identity;
-      v->expiry = after(now, PACKET_LIFETIME);
+      v = reverse_place(n, ingress, now);
+      if (!v && !ingress)
+        return RNC_AGAIN; /* the application waits until its earlier packets are done */
+      if (v) { /* else the packet goes on, and only its proof will not find the way back */
+        memset(v, 0, sizeof(*v));
+        v->used = 1;
+        memcpy(v->hash, hash, 32);
+        v->in = ingress;
+        v->out = route->route.interface_id;
+        v->signer = route->route.announce.identity;
+        v->expiry = after(now, PACKET_LIFETIME);
+      }
     }
   }
   if (route->route.hops > 1) {
@@ -2822,6 +2911,9 @@ rnc_result rnc_node_input(rnc_node *n, uint32_t ingress,
    * learned and never passed on. Everything else keeps the stricter 127 bound. */
   if (p.hops >= (type == RNC_ANNOUNCE ? 128u : 127u))
     return RNC_PROTOCOL;
+  /* as Transport.inbound: an announce must leave room for the transport id a relay adds */
+  if (type == RNC_ANNOUNCE && p.data_size > RELAYED_ANNOUNCE_MAX)
+    return RNC_PROTOCOL;
   /* the reference's hop limiter, on the hops as they arrived: such a packet is dropped, and that is no error */
   if (p.hops >= n->hop_limit || (interface(n, ingress)->hop_limit && p.hops >= interface(n, ingress)->hop_limit))
     return RNC_OK;
@@ -3045,8 +3137,12 @@ rnc_result rnc_node_tick(rnc_node *n, uint64_t unix_seconds, uint64_t now) {
       if (best == RNC_NODE_QUEUE)
         break;
       if (rnc_packet_encode(&n->queued[best].packet, raw, sizeof(raw), &wire) !=
-          RNC_OK)
-        return RNC_PROTOCOL;
+          RNC_OK) {
+        /* never expected: dropped, since keeping it would fail this tick and every later one */
+        n->queued[best].used = 0;
+        again = 1;
+        continue;
+      }
       /* Default 2 percent announce bandwidth, rounded up in milliseconds. */
       wait = ((uint64_t)wire * UINT64_C(8000000) +
               (uint64_t)iface->bitrate * (iface->cap ? iface->cap : 20u) - 1u) /
@@ -3070,6 +3166,8 @@ rnc_result rnc_node_tick(rnc_node *n, uint64_t unix_seconds, uint64_t now) {
   return RNC_OK;
 }
 
+/* A path learned at 128 hops has no wire form, so checkpoints leave it out. */
+static int route_storable(const node_route *entry) { return entry->packet.hops <= 127; }
 /* Checkpoints contain signed announces and an owner signature. The host owns
  * their file/transaction policy; importing cannot create application
  * privileges. */
@@ -3135,7 +3233,8 @@ rnc_result rnc_node_state_export(const rnc_node *n, const rnc_identity *owner,
       !written)
     return RNC_INVALID;
   for (i = 0; i < RNC_NODE_ROUTES; i++)
-    if (n->routes[i].used && n->routes[i].route.expires_ms > now) {
+    if (n->routes[i].used && n->routes[i].route.expires_ms > now &&
+        route_storable(&n->routes[i])) {
       r = rnc_packet_encode(&n->routes[i].packet, raw, sizeof(raw), &size);
       if (r != RNC_OK)
         return r;
@@ -3154,7 +3253,8 @@ rnc_result rnc_node_state_export(const rnc_node *n, const rnc_identity *owner,
   state[30] = (uint8_t)(count >> 8);
   state[31] = (uint8_t)count;
   for (i = 0; i < RNC_NODE_ROUTES; i++)
-    if (n->routes[i].used && n->routes[i].route.expires_ms > now) {
+    if (n->routes[i].used && n->routes[i].route.expires_ms > now &&
+        route_storable(&n->routes[i])) {
       const node_route *entry = &n->routes[i];
       uint64_t seconds = (entry->route.expires_ms - now + 999u) / 1000u;
       r = rnc_packet_encode(&entry->packet, raw, sizeof(raw), &size);
@@ -3581,7 +3681,7 @@ rnc_result rnc_node_tunnels_export(const rnc_node *n, const rnc_identity *owner,
     count++;
     need += 41;
     for (k = 0; k < RNC_NODE_TUNNEL_PATHS; k++)
-      if (n->tunnels[i].paths[k].used) {
+      if (n->tunnels[i].paths[k].used && route_storable(&n->tunnels[i].paths[k].entry)) {
         r = rnc_packet_encode(&n->tunnels[i].paths[k].entry.packet, raw,
                               sizeof(raw), &size);
         if (r != RNC_OK)
@@ -3612,7 +3712,7 @@ rnc_result rnc_node_tunnels_export(const rnc_node *n, const rnc_identity *owner,
     for (k = 0; k < RNC_NODE_TUNNEL_PATHS; k++) {
       const node_tunnel_path *p = &t->paths[k];
       uint64_t path_seconds;
-      if (!p->used)
+      if (!p->used || !route_storable(&p->entry))
         continue;
       r = rnc_packet_encode(&p->entry.packet, raw, sizeof(raw), &size);
       if (r != RNC_OK) {

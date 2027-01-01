@@ -666,9 +666,27 @@ static void find_allowed_file(void) {
   }
   allowed_path[0] = 0;
 }
+/* With every session taken, the one that has waited longest without showing an allowed identity makes way: peers
+ * that say nothing do not keep the others out. Nobody else is interrupted. */
+static session *session_reclaim(app *a, uint64_t unix_now, uint64_t now) {
+  session *s = NULL;
+  rnc_link_event le;
+  size_t i;
+  for (i = 0; i < SESSIONS; i++)
+    if (!sessions[i].authenticated && (!s || sessions[i].state_since < s->state_since))
+      s = &sessions[i];
+  if (!s)
+    return NULL;
+  (void)rnc_link_close(s->link, now);
+  while (rnc_link_poll(s->link, &le) == RNC_OK)
+    if (le.type == RNC_LINK_SEND)
+      (void)rnc_node_send(a->node, &le.packet, unix_now, now);
+  session_release(a, s);
+  return s;
+}
 static rnc_result accept_link(app *a, const rnc_identity *id,
                               const uint8_t destination[16],
-                              const rnc_node_event *event, uint64_t now) {
+                              const rnc_node_event *event, uint64_t unix_now, uint64_t now) {
   session *s = NULL;
   size_t i;
   rnc_result r;
@@ -677,6 +695,8 @@ static rnc_result accept_link(app *a, const rnc_identity *id,
       s = &sessions[i];
       break;
     }
+  if (!s)
+    s = session_reclaim(a, unix_now, now);
   if (!s)
     return RNC_NO_SPACE;
   load_allowed_file();
@@ -806,7 +826,7 @@ static int listen_mode(rnc_identity *id, app *a) {
       p = &event.node.packet;
       if ((p->flags & 3u) == RNC_LINKREQUEST) {
         if (!memcmp(p->destination, destination, 16))
-          (void)accept_link(a, id, destination, &event.node, now);
+          (void)accept_link(a, id, destination, &event.node, unix_now, now);
         continue;
       }
       for (i = 0; i < SESSIONS; i++)

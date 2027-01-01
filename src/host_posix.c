@@ -494,7 +494,7 @@ typedef struct host_interface {
    * run of looks without progress */
   uint64_t ic_packets, ic_bytes, ic_hold_until, ec_sent_prev, ec_last_drain;
   unsigned ec_zero_ticks;
-  int ic_gated, ec_stalled;
+  int ic_gated, ec_stalled, ec_blocked; /* ec_blocked: the socket took nothing at the last try */
 } host_interface;
 struct rnc_host {
   rnc_node *node;
@@ -1755,7 +1755,8 @@ rnc_host *rnc_host_new(rnc_node *node) {
  * below the low mark, held interfaces are released as their hold runs out, one per look. Reaching the high mark
  * holds the busiest one at once. A shared-instance client is never held, and neither is anything but a TCP peer
  * that connected to us.
- * Egress: every second, a peer whose queue holds frames but whose sent count has not moved for three looks (with
+ * Egress, for every TCP connection, shared-instance clients and the ones made by this host too, as in the reference:
+ * every second, a peer whose queue holds frames but whose sent count has not moved for three looks (with
  * the queue at three quarters or more) is stalled, and its packets are dropped instead of holding up the whole
  * node; one that sends nothing for 12 seconds is dropped as a connection. */
 #define IC_INTERVAL_MS 250u
@@ -1767,6 +1768,9 @@ rnc_host *rnc_host_new(rnc_node *node) {
 static int dp_peer(const host_interface *f) {
   return f->used && f->accepted && f->status.kind == RNC_HOST_TCP_CONNECT && !f->status.local && !f->sam_role &&
          f->node_added;
+}
+static int ec_peer(const host_interface *f) {
+  return f->used && f->status.kind == RNC_HOST_TCP_CONNECT && !f->sam_role && f->node_added && !f->connecting;
 }
 static size_t wm_high(void) { return RNC_NODE_EVENTS * 90u / 100u < 4u ? 4u : RNC_NODE_EVENTS * 90u / 100u; }
 static size_t wm_mid(void) { return RNC_NODE_EVENTS * 68u / 100u < 2u ? 2u : RNC_NODE_EVENTS * 68u / 100u; }
@@ -1840,7 +1844,7 @@ static void egress_control(rnc_host *h) {
   for (i = 0; i < RNC_HOST_SLOTS; ++i) {
     host_interface *f = &h->interfaces[i];
     uint64_t drained;
-    if (!dp_peer(f) || f->fd < 0)
+    if (!ec_peer(f) || f->fd < 0)
       continue;
     drained = f->status.tx_packets - f->ec_sent_prev;
     f->ec_sent_prev = f->status.tx_packets;
@@ -1850,7 +1854,7 @@ static void egress_control(rnc_host *h) {
       f->ec_stalled = f->status.tx_stalled = 0;
       continue;
     }
-    if (!f->ec_last_drain)
+    if (!f->ec_last_drain || !f->ec_blocked) /* waiting for its bit rate is no fault of the peer */
       f->ec_last_drain = h->now;
     if (h->now - f->ec_last_drain >= EC_DEAD_TIME_MS) {
       rnc_logf(RNC_LOG_NOTICE, "host", "no egress drain progress for %u s on %s, tearing down",
@@ -2682,12 +2686,57 @@ static size_t clients_of(const rnc_host *h, uint32_t parent) {
       ++n;
   return n;
 }
+/* The connections held by peers at one address. Peers that come through an I2P router share the router's. */
+static size_t held_by(const rnc_host *h, const char *ip) {
+  size_t i, n = 0;
+  for (i = 0; i < RNC_HOST_SLOTS; ++i) {
+    const host_interface *f = &h->interfaces[i];
+    n += f->used && f->accepted && !f->status.local && !f->sam_role && !strcmp(f->peer_ip, ip);
+  }
+  return n;
+}
+/* Every place is taken and a connection from `ip` has come, `held` of them with it. A peer that connected and has
+ * not sent one valid packet makes way, else one of an address that holds more places than the newcomer's, else, for
+ * a program of this machine (`local`), any peer. Among equals the address with the most connections is chosen, then
+ * the one quiet longest. Returns whether a place was freed. */
+static int make_place(rnc_host *h, size_t held, int local) {
+  host_interface *best = NULL;
+  size_t i, best_held = 0;
+  int best_silent = 0;
+  for (i = 0; i < RNC_HOST_SLOTS; ++i) {
+    host_interface *f = &h->interfaces[i];
+    size_t n;
+    int silent;
+    uint64_t heard, best_heard;
+    if (!dp_peer(f))
+      continue;
+    n = held_by(h, f->peer_ip);
+    silent = !f->status.rx_packets;
+    if (!silent && !local && n <= held)
+      continue;
+    heard = silent ? f->spawned_at : f->last_heard;
+    best_heard = !best ? 0 : best_silent ? best->spawned_at : best->last_heard;
+    if (!best || silent > best_silent ||
+        (silent == best_silent && (n > best_held || (n == best_held && heard < best_heard)))) {
+      best = f;
+      best_held = n;
+      best_silent = silent;
+    }
+  }
+  if (!best)
+    return 0;
+  rnc_logf(RNC_LOG_NOTICE, "host", "every place is taken: closing %s (%s)", best->status.name,
+           best_silent ? "it has sent nothing" : "its address holds the most");
+  best->flap_pending = 0; /* not the peer's doing */
+  return rnc_host_remove(h, best->status.interface_id) == RNC_OK;
+}
 static void accept_tcp(rnc_host *h, host_interface *parent) {
   int fd;
   host_interface *f;
   struct sockaddr_storage peer;
   socklen_t peer_size = sizeof(peer);
   char ip[INET6_ADDRSTRLEN] = "";
+  rnc_result r;
   fd = accept(parent->fd, (struct sockaddr *)&peer, &peer_size);
   if (fd < 0)
     return;
@@ -2726,6 +2775,8 @@ static void accept_tcp(rnc_host *h, host_interface *parent) {
   else
     tcp_tune(fd);
   f = empty_interface(h);
+  if (!f && make_place(h, held_by(h, ip) + 1u, parent->status.local))
+    f = empty_interface(h);
   if (!f || h->next_id < 0x80000000u) {
     close(fd);
     ++parent->status.dropped_packets;
@@ -2762,7 +2813,10 @@ static void accept_tcp(rnc_host *h, host_interface *parent) {
   f->has_ifac = parent->has_ifac;
   if (f->has_ifac)
     f->ifac = parent->ifac;
-  if (activate(h, f) != RNC_OK) {
+  r = activate(h, f);
+  if (r == RNC_NO_SPACE && make_place(h, held_by(h, ip), f->status.local))
+    r = activate(h, f);
+  if (r != RNC_OK) {
     close(fd);
     OPENSSL_cleanse(f, sizeof(*f));
     ++parent->status.dropped_packets;
@@ -4047,6 +4101,7 @@ static rnc_result flush_interface(rnc_host *h, host_interface *f) {
 #endif
   } else
     sent = write(fd, q->data + q->offset, q->size - q->offset);
+  f->ec_blocked = sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
   if (sent < 0) {
     if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
       return RNC_OK;
@@ -4124,6 +4179,7 @@ rnc_result rnc_host_step(rnc_host *h, int timeout, uint64_t unix_seconds,
   struct pollfd pf[RNC_HOST_SLOTS * 3u];
   host_interface *owners[RNC_HOST_SLOTS * 3u];
   unsigned kinds[RNC_HOST_SLOTS * 3u];
+  uint32_t ids[RNC_HOST_SLOTS * 3u]; /* accepting a connection may give the slot and descriptor of another to it */
   size_t i, count = 0;
   rnc_result r;
   int rc;
@@ -4319,6 +4375,7 @@ rnc_result rnc_host_step(rnc_host *h, int timeout, uint64_t unix_seconds,
           (f->ic_gated ? 0 : POLLIN) | (f->connecting || f->queue_count ? POLLOUT : 0);
       pf[count].revents = 0;
       owners[count] = f;
+      ids[count] = f->status.interface_id;
       kinds[count++] = 0;
     }
     if (f->discovery_fd >= 0) {
@@ -4326,6 +4383,7 @@ rnc_result rnc_host_step(rnc_host *h, int timeout, uint64_t unix_seconds,
       pf[count].events = POLLIN;
       pf[count].revents = 0;
       owners[count] = f;
+      ids[count] = f->status.interface_id;
       kinds[count++] = 1;
     }
     if (f->unicast_fd >= 0) {
@@ -4333,6 +4391,7 @@ rnc_result rnc_host_step(rnc_host *h, int timeout, uint64_t unix_seconds,
       pf[count].events = POLLIN;
       pf[count].revents = 0;
       owners[count] = f;
+      ids[count] = f->status.interface_id;
       kinds[count++] = 2;
     }
   }
@@ -4344,7 +4403,7 @@ rnc_result rnc_host_step(rnc_host *h, int timeout, uint64_t unix_seconds,
     int fd = kinds[i] == 1   ? f->discovery_fd
              : kinds[i] == 2 ? f->unicast_fd
                              : f->fd;
-    if (!f->used || fd != pf[i].fd)
+    if (!f->used || f->status.interface_id != ids[i] || fd != pf[i].fd)
       continue;
     if (kinds[i]) {
       if (pf[i].revents & POLLIN)

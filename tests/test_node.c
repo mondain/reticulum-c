@@ -1022,6 +1022,429 @@ static void announce_deferred_full(void) {
   rnc_node_free(n);
   rnc_identity_clear(&id);
 }
+/* A validly signed announce of `size` data bytes: a hostile peer is not bound by the size limit of
+ * rnc_announce_create. */
+static rnc_packet announce_of_size(size_t size) {
+  rnc_identity id = identity();
+  rnc_packet p;
+  uint8_t signed_data[RNC_MTU];
+  CHECK(size >= 148 && size <= RNC_MTU - 19);
+  CHECK(rnc_announce_create(&id, "size.limit", NULL, 0, 1000, rng, NULL, &p) == RNC_OK);
+  memset(p.data + 148, 0x41, size - 148);
+  p.data_size = size;
+  memcpy(signed_data, p.destination, 16);
+  memcpy(signed_data + 16, p.data, 84);
+  memcpy(signed_data + 100, p.data + 148, size - 148);
+  CHECK(rnc_identity_sign(&id, signed_data, size - 48, p.data + 84) == RNC_OK);
+  rnc_identity_clear(&id);
+  return p;
+}
+static unsigned sends(rnc_node *n, uint32_t iface) {
+  rnc_node_event e;
+  unsigned count = 0;
+  while (rnc_node_poll(n, &e) == RNC_OK)
+    count += e.type == RNC_NODE_SEND && e.interface_id == iface;
+  return count;
+}
+static rnc_node *transport_node(const rnc_identity *id) {
+  rnc_node *n = rnc_node_new(id, 1, rng, NULL);
+  CHECK(n && rnc_node_add_interface(n, 1, 1000000) == RNC_OK &&
+        rnc_node_add_interface(n, 2, 1000000) == RNC_OK);
+  return n;
+}
+static void ask_path(rnc_node *n, uint32_t iface, const uint8_t destination[16], uint64_t now) {
+  uint8_t asker[16] = {9}, tag[16];
+  rnc_packet request;
+  CHECK(rng(NULL, tag, 16) == RNC_OK);
+  CHECK(rnc_path_request_create(destination, asker, tag, 16, &request) == RNC_OK);
+  CHECK(rnc_node_input(n, iface, &request, 1000, now) == RNC_OK);
+}
+/* The node goes on working: a new announce is still learned and passed on. */
+static void still_relays(rnc_node *n, uint64_t now) {
+  rnc_packet p = announce_of_size(148);
+  discard(n);
+  CHECK(rnc_node_input(n, 1, &p, 1000, now) == RNC_OK);
+  CHECK(rnc_node_tick(n, 1000, now + 2000) == RNC_OK);
+  CHECK(sends(n, 2) == 1);
+}
+/* Relaying adds a 16 byte transport id, so an announce with no room for it is refused on arrival
+ * (Transport.inbound: "Excessive announce payload"). Queued, it could never be encoded and the
+ * node's tick failed from then on. */
+static void announce_oversize(void) {
+  static const size_t sizes[] = {465, 466, 481};
+  size_t i;
+  unsigned response;
+  for (i = 0; i < 3; i++)
+    for (response = 0; response < 2; response++) {
+      rnc_identity self = identity();
+      rnc_node *n = transport_node(&self);
+      rnc_packet p = announce_of_size(sizes[i]);
+      rnc_route route;
+      int fits = sizes[i] == 465;
+      p.context = response ? 11 : 0;
+      CHECK(rnc_node_input(n, 1, &p, 1000, 0) == (fits ? RNC_OK : RNC_PROTOCOL));
+      CHECK((rnc_node_lookup(n, p.destination, 0, &route) == RNC_OK) == fits);
+      discard(n);
+      CHECK(rnc_node_tick(n, 1000, 2000) == RNC_OK);
+      CHECK(sends(n, 2) == (fits && !response ? 1u : 0u));
+      ask_path(n, 2, p.destination, 3000);
+      CHECK(rnc_node_tick(n, 1000, 9000) == RNC_OK);
+      still_relays(n, 20000);
+      rnc_node_free(n);
+      rnc_identity_clear(&self);
+    }
+}
+/* A path at 128 hops is known but cannot be sent on, so a request for it gets no answer. */
+static void path_request_hop_limit(void) {
+  unsigned hops;
+  for (hops = 126; hops <= 127; hops++) {
+    rnc_identity self = identity();
+    rnc_node *n = transport_node(&self);
+    rnc_packet p = announce_of_size(148);
+    p.hops = (uint8_t)hops;
+    p.context = 11; /* learned without being passed on */
+    CHECK(rnc_node_input(n, 1, &p, 1000, 0) == RNC_OK);
+    discard(n);
+    ask_path(n, 2, p.destination, 100);
+    CHECK(rnc_node_tick(n, 1000, 9000) == RNC_OK);
+    CHECK(sends(n, 2) == (hops == 126 ? 1u : 0u));
+    still_relays(n, 20000);
+    rnc_node_free(n);
+    rnc_identity_clear(&self);
+  }
+}
+/* A path at 128 hops has no wire form: the checkpoint leaves it out and keeps the others. */
+static void state_hop_limit(void) {
+  rnc_identity self = identity();
+  rnc_node *a = transport_node(&self), *b = transport_node(&self);
+  rnc_packet far = announce_of_size(148), near = announce_of_size(148);
+  rnc_route route;
+  uint8_t state[2048];
+  size_t written;
+  far.hops = 127;
+  CHECK(rnc_node_input(a, 1, &far, 1000, 0) == RNC_OK);
+  CHECK(rnc_node_input(a, 1, &near, 1000, 0) == RNC_OK);
+  CHECK(rnc_node_state_export(a, &self, 1000, 10, state, sizeof(state), &written) == RNC_OK);
+  CHECK(rnc_node_state_import(b, &self, 1000, 10, state, written) == RNC_OK);
+  CHECK(rnc_node_lookup(b, near.destination, 10, &route) == RNC_OK);
+  CHECK(rnc_node_lookup(b, far.destination, 10, &route) != RNC_OK);
+  rnc_node_free(a);
+  rnc_node_free(b);
+  rnc_identity_clear(&self);
+}
+/* A checkpoint of 0.10.0 or before can hold an oversize announce: it loads, and a request for
+ * that path does not stop the node. */
+static void state_oversize(void) {
+  rnc_identity self = identity();
+  rnc_node *n = transport_node(&self);
+  rnc_packet p = announce_of_size(481);
+  uint8_t state[1024] = {'R', 'N', 'C', 'S', 1};
+  size_t wire, at = 46;
+  p.hops = 1;
+  memcpy(state + 6, self.hash, 16);
+  state[28] = 1000 >> 8; /* written at 1000 */
+  state[29] = 1000 & 0xff;
+  state[31] = 1; /* one path */
+  state[35] = 1; /* on interface 1 */
+  state[42] = 2000 >> 8; /* until 2000 */
+  state[43] = 2000 & 0xff;
+  CHECK(rnc_packet_encode(&p, state + at, sizeof(state) - at, &wire) == RNC_OK);
+  state[44] = (uint8_t)(wire >> 8);
+  state[45] = (uint8_t)wire;
+  at += wire;
+  CHECK(rnc_identity_sign(&self, state, at, state + at) == RNC_OK);
+  CHECK(rnc_node_state_import(n, &self, 1000, 10, state, at + 64) == RNC_OK);
+  ask_path(n, 2, p.destination, 100);
+  CHECK(rnc_node_tick(n, 1000, 9000) == RNC_OK);
+  CHECK(sends(n, 2) == 0);
+  still_relays(n, 20000);
+  rnc_node_free(n);
+  rnc_identity_clear(&self);
+}
+/* ---- full tables. The reference's tables have no fixed size. Here a full one makes room or drops the
+ * packet: an input that is refused is held by the host, which then stops reading that interface. ---- */
+#define FLOOD 300u /* more than any of the node's tables holds */
+/* Interface 2 leads to `far`, interfaces 1 and 3 are two neighbours that send to it. */
+static rnc_node *relay_node(const rnc_identity *self, const rnc_identity *far, rnc_packet *announce) {
+  rnc_node *n = transport_node(self);
+  rnc_interface_policy open = {0};
+  uint32_t i;
+  CHECK(rnc_node_add_interface(n, 3, 1000000) == RNC_OK);
+  open.mode = RNC_MODE_GATEWAY;
+  open.ingress.disabled = 1;
+  for (i = 1; i <= 3; i++)
+    CHECK(rnc_node_interface_policy(n, i, &open) == RNC_OK);
+  CHECK(rnc_announce_create(far, "full.table", NULL, 0, 1000, rng, NULL, announce) == RNC_OK);
+  CHECK(rnc_node_input(n, 2, announce, 1000, 1) == RNC_OK);
+  CHECK(rnc_node_tick(n, 1000, 2000) == RNC_OK);
+  discard(n);
+  return n;
+}
+/* a packet of random content that `self` is asked to pass on */
+static rnc_packet to_relay(const rnc_identity *self, const rnc_packet *announce, unsigned type) {
+  rnc_packet p = {0};
+  p.flags = (uint8_t)(0x40u | type);
+  memcpy(p.destination, announce->destination, 16);
+  memcpy(p.transport_id, self->hash, 16);
+  p.data_size = type == RNC_LINKREQUEST ? 64 : 32;
+  CHECK(rng(NULL, p.data, p.data_size) == RNC_OK);
+  return p;
+}
+static void relay_flood(rnc_node *n, const rnc_identity *self, const rnc_packet *announce, unsigned type,
+                        uint64_t now) {
+  unsigned i;
+  for (i = 0; i < FLOOD; i++) {
+    rnc_packet p = to_relay(self, announce, type);
+    CHECK(rnc_node_input(n, 1, &p, 1000, now) == RNC_OK);
+    CHECK(sends(n, 2) == 1);
+  }
+}
+static rnc_packet delivery_proof(const rnc_identity *far, const rnc_packet *of) {
+  rnc_packet proof = {0};
+  uint8_t hash[32];
+  CHECK(rnc_packet_hash(of, hash) == RNC_OK);
+  proof.flags = RNC_PROOF;
+  memcpy(proof.destination, hash, 16);
+  CHECK(rnc_identity_sign(far, hash, 32, proof.data) == RNC_OK);
+  proof.data_size = 64;
+  return proof;
+}
+static void full_reverse(void) {
+  rnc_identity self = identity(), far = identity();
+  rnc_packet announce, first, proof, own = {0};
+  rnc_node *n = relay_node(&self, &far, &announce);
+  rnc_node_event e;
+  uint8_t hash[32];
+  unsigned delivered = 0;
+  memcpy(own.destination, announce.destination, 16);
+  own.data_size = 9;
+  CHECK(rnc_node_send_tracked(n, &own, 60000, 1000, 2900, hash) == RNC_OK);
+  first = to_relay(&self, &announce, RNC_DATA);
+  CHECK(rnc_node_input(n, 3, &first, 1000, 3000) == RNC_OK);
+  discard(n);
+  relay_flood(n, &self, &announce, RNC_DATA, 3100);
+  /* the proof for the other neighbour still finds its way back... */
+  proof = delivery_proof(&far, &first);
+  CHECK(rnc_node_input(n, 2, &proof, 1000, 3200) == RNC_OK);
+  CHECK(sends(n, 3) == 1);
+  /* ...so does the one for what the node sent itself... */
+  proof = delivery_proof(&far, &own);
+  CHECK(rnc_node_input(n, 2, &proof, 1000, 3300) == RNC_OK);
+  while (rnc_node_poll(n, &e) == RNC_OK)
+    delivered += e.type == RNC_NODE_RECEIPT && e.receipt_status == RNC_RECEIPT_DELIVERED;
+  CHECK(delivered == 1);
+  /* ...and one for the newest of the flood; and the node can still send */
+  first = to_relay(&self, &announce, RNC_DATA);
+  CHECK(rnc_node_input(n, 1, &first, 1000, 3400) == RNC_OK);
+  own.data[0] = 1;
+  CHECK(rnc_node_send(n, &own, 1000, 3400) == RNC_OK);
+  own.data[0] = 2;
+  CHECK(rnc_node_send(n, &own, 1000, 3400) == RNC_OK);
+  discard(n);
+  proof = delivery_proof(&far, &first);
+  CHECK(rnc_node_input(n, 2, &proof, 1000, 3500) == RNC_OK);
+  CHECK(sends(n, 1) == 1);
+  rnc_node_free(n);
+  rnc_identity_clear(&self);
+  rnc_identity_clear(&far);
+}
+/* `far` accepts the link that `request` asked for: the node then carries its traffic */
+static void link_accepted(rnc_node *n, const rnc_identity *far, const rnc_packet *request, uint32_t from,
+                          uint64_t now, uint8_t id[16]) {
+  rnc_packet proof = {0};
+  uint8_t hash[32], signed_data[80];
+  CHECK(rnc_packet_hash(request, hash) == RNC_OK);
+  memcpy(id, hash, 16);
+  proof.flags = (uint8_t)(RNC_PROOF | (RNC_LINK << 2));
+  proof.context = 255;
+  memcpy(proof.destination, id, 16);
+  memset(proof.data + 64, 7, 32);
+  memcpy(signed_data, id, 16);
+  memcpy(signed_data + 16, proof.data + 64, 32);
+  memcpy(signed_data + 48, far->public_key + 32, 32);
+  CHECK(rnc_identity_sign(far, signed_data, 80, proof.data) == RNC_OK);
+  proof.data_size = 96;
+  CHECK(rnc_node_input(n, 2, &proof, 1000, now) == RNC_OK);
+  CHECK(sends(n, from) == 1);
+}
+/* whether a packet of a link that came in on `from` is carried on to interface 2 */
+static int link_carried(rnc_node *n, const uint8_t id[16], uint32_t from, uint64_t now) {
+  rnc_packet p = {0};
+  p.flags = RNC_LINK << 2;
+  memcpy(p.destination, id, 16);
+  p.data_size = 20;
+  return rnc_node_input(n, from, &p, 1000, now) == RNC_OK && sends(n, 2) == 1;
+}
+static void full_links(void) {
+  rnc_identity self = identity(), far = identity();
+  rnc_packet announce, p;
+  rnc_node *n = relay_node(&self, &far, &announce);
+  uint8_t other[16], id[16], oldest[16], newest[16], bound[16] = {1}, late[16] = {2};
+  unsigned i;
+  CHECK(rnc_node_bind_link(n, bound) == RNC_OK);
+  p = to_relay(&self, &announce, RNC_LINKREQUEST);
+  CHECK(rnc_node_input(n, 3, &p, 1000, 3000) == RNC_OK);
+  discard(n);
+  link_accepted(n, &far, &p, 3, 3000, other);
+  /* requests that nobody accepts take no place from an open link */
+  relay_flood(n, &self, &announce, RNC_LINKREQUEST, 3100);
+  CHECK(link_carried(n, other, 3, 3200));
+  /* a neighbour whose own open links fill the table gets no more of them, and loses none */
+  for (i = 0; i < FLOOD; i++) {
+    unsigned out;
+    p = to_relay(&self, &announce, RNC_LINKREQUEST);
+    CHECK(rnc_node_input(n, 1, &p, 1000, 3300 + i) == RNC_OK);
+    out = sends(n, 2);
+    if (!out)
+      break;
+    link_accepted(n, &far, &p, 1, 3300 + i, newest);
+    if (!i)
+      memcpy(oldest, newest, 16);
+  }
+  CHECK(i > 1 && i < FLOOD);
+  CHECK(link_carried(n, newest, 1, 4000));
+  /* the other neighbour still opens links, at the expense of the one that holds the most: its least used */
+  p = to_relay(&self, &announce, RNC_LINKREQUEST);
+  CHECK(rnc_node_input(n, 3, &p, 1000, 4100) == RNC_OK);
+  CHECK(sends(n, 2) == 1);
+  link_accepted(n, &far, &p, 3, 4100, id);
+  CHECK(link_carried(n, id, 3, 4200) && link_carried(n, other, 3, 4200));
+  CHECK(link_carried(n, newest, 1, 4200) && !link_carried(n, oldest, 1, 4200));
+  /* the node's own links always get a place and keep it */
+  CHECK(rnc_node_bind_link(n, late) == RNC_OK);
+  relay_flood(n, &self, &announce, RNC_LINKREQUEST, 200000); /* the relayed links have timed out */
+  CHECK(rnc_node_bind_link(n, bound) == RNC_STATE && rnc_node_bind_link(n, late) == RNC_STATE);
+  rnc_node_free(n);
+  rnc_identity_clear(&self);
+  rnc_identity_clear(&far);
+}
+static unsigned answers(rnc_node *n, uint32_t iface) {
+  rnc_node_event e;
+  unsigned count = 0;
+  while (rnc_node_poll(n, &e) == RNC_OK)
+    count += e.type == RNC_NODE_SEND && e.interface_id == iface && (e.packet.flags & 3u) == RNC_ANNOUNCE &&
+             e.packet.context == 11;
+  return count;
+}
+static void full_requests(void) {
+  rnc_identity self = identity(), far = identity();
+  rnc_packet announce, wanted = announce_of_size(148), mine = announce_of_size(148), again;
+  rnc_node *n = relay_node(&self, &far, &announce);
+  uint8_t asker[16] = {9}, tag[16] = {1};
+  unsigned i;
+  ask_path(n, 3, wanted.destination, 3000); /* nobody has answered these two yet */
+  discard(n);
+  ask_path(n, 1, mine.destination, 3000);
+  discard(n);
+  CHECK(rnc_path_request_create(announce.destination, asker, tag, 16, &again) == RNC_OK);
+  CHECK(rnc_node_input(n, 1, &again, 1000, 3000) == RNC_OK);
+  discard(n);
+  for (i = 0; i < 100; i++) {
+    ask_path(n, 1, announce.destination, 3100);
+    discard(n);
+  }
+  ask_path(n, 1, self.hash, 3200); /* a further open one takes the place of an answered one */
+  CHECK(rnc_node_tick(n, 1000, 5000) == RNC_OK);
+  CHECK(answers(n, 1) == 1);
+  /* a request seen before is not taken for a new one, though its entry has made way */
+  CHECK(rnc_node_input(n, 1, &again, 1000, 5100) == RNC_OK);
+  CHECK(rnc_node_input_class(n) == RNC_INPUT_FILTERED);
+  CHECK(rnc_node_tick(n, 1000, 7000) == RNC_OK);
+  CHECK(answers(n, 1) == 0);
+  /* another neighbour is answered */
+  ask_path(n, 3, announce.destination, 7100);
+  CHECK(rnc_node_tick(n, 1000, 9000) == RNC_OK);
+  CHECK(answers(n, 3) == 1);
+  /* the open requests of both are still known when the answers come */
+  mine.context = 11;
+  CHECK(rnc_node_input(n, 2, &mine, 1000, 9050) == RNC_OK);
+  CHECK(answers(n, 1) == 1);
+  wanted.context = 11;
+  CHECK(rnc_node_input(n, 2, &wanted, 1000, 9100) == RNC_OK);
+  CHECK(answers(n, 3) == 1);
+  rnc_node_free(n);
+  rnc_identity_clear(&self);
+  rnc_identity_clear(&far);
+}
+/* How many of 100 open requests of interface 1 get their answer, when `known` further ones for a path the node
+ * knows, which it answers itself, came after them. */
+static unsigned open_answered(unsigned known) {
+  rnc_identity self = identity(), far = identity();
+  rnc_packet announce, wanted[100], other = announce_of_size(148), late = announce_of_size(148);
+  rnc_node *n = relay_node(&self, &far, &announce);
+  uint8_t asker[16] = {9}, tag[16] = {1};
+  rnc_packet again;
+  unsigned i, count = 0;
+  ask_path(n, 3, other.destination, 3000);
+  discard(n);
+  for (i = 0; i < 100; i++) {
+    wanted[i] = announce_of_size(148);
+    wanted[i].context = 11;
+    ask_path(n, 1, wanted[i].destination, 3000);
+    discard(n);
+  }
+  ask_path(n, 3, late.destination, 3050);
+  discard(n);
+  CHECK(rnc_path_request_create(announce.destination, asker, tag, 16, &again) == RNC_OK);
+  for (i = 0; i < known; i++) {
+    CHECK(rnc_node_input(n, 1, &again, 1000, 3100) == RNC_OK);
+    CHECK(rnc_node_input_class(n) == (i ? RNC_INPUT_FILTERED : 0u));
+    discard(n);
+  }
+  for (i = 0; i < 100; i++) {
+    CHECK(rnc_node_input(n, 2, &wanted[i], 1000, 3200) == RNC_OK);
+    count += answers(n, 1);
+  }
+  /* the other neighbour's requests, before and after those, have their places */
+  other.context = late.context = 11;
+  CHECK(rnc_node_input(n, 2, &other, 1000, 3300) == RNC_OK);
+  CHECK(answers(n, 3) == 1);
+  CHECK(rnc_node_input(n, 2, &late, 1000, 3300) == RNC_OK);
+  CHECK(answers(n, 3) == 1);
+  rnc_node_free(n);
+  rnc_identity_clear(&self);
+  rnc_identity_clear(&far);
+  return count;
+}
+/* a request that was answered at once takes no place from one that still waits, and is known when it comes again */
+static void full_open_requests(void) {
+  unsigned open = open_answered(0);
+  CHECK(open > 0 && open < 100);
+  CHECK(open_answered(2) == open);
+}
+/* The announce queue of a slow interface is full: path requests and the answers to them do not wait for it. */
+static void full_queue(void) {
+  rnc_identity self = identity();
+  rnc_node *n = rnc_node_new(&self, 1, rng, NULL);
+  rnc_interface_policy open = {0};
+  rnc_packet p, wanted = announce_of_size(148);
+  uint8_t own[16];
+  unsigned i;
+  CHECK(n && rnc_node_add_interface(n, 1, 1000000) == RNC_OK && rnc_node_add_interface(n, 2, 1000) == RNC_OK);
+  open.mode = RNC_MODE_GATEWAY;
+  open.ingress.disabled = 1;
+  CHECK(rnc_node_interface_policy(n, 1, &open) == RNC_OK && rnc_node_interface_policy(n, 2, &open) == RNC_OK);
+  CHECK(rnc_node_add_destination(n, &self, "full.queue", NULL, 0, own) == RNC_OK);
+  ask_path(n, 2, wanted.destination, 10);
+  discard(n);
+  for (i = 0; i < 100; i++) {
+    p = announce_of_size(148);
+    CHECK(rnc_node_input(n, 1, &p, 1000, 20) == RNC_OK);
+    discard(n);
+  }
+  /* the answer to an open request goes out at once */
+  CHECK(rnc_node_input(n, 1, &wanted, 1000, 30) == RNC_OK);
+  CHECK(answers(n, 2) == 1);
+  /* no room to answer with a path as far away as those that wait: the request is dropped, not held */
+  ask_path(n, 2, p.destination, 40);
+  /* the node's own destination is closer than all that wait */
+  ask_path(n, 2, own, 50);
+  CHECK(rnc_node_tick(n, 1000, 3000) == RNC_OK);
+  p = sent(n, 2);
+  CHECK(p.context == 11 && !memcmp(p.destination, own, 16));
+  rnc_node_free(n);
+  rnc_identity_clear(&self);
+}
 int main(int argc, char **argv) {
   CHECK(argc == 2);
   if (!strcmp(argv[1], "paths"))
@@ -1052,6 +1475,24 @@ int main(int argc, char **argv) {
     hops_to();
   else if (!strcmp(argv[1], "announce_hop_limit"))
     announce_hop_limit();
+  else if (!strcmp(argv[1], "announce_oversize"))
+    announce_oversize();
+  else if (!strcmp(argv[1], "path_request_hop_limit"))
+    path_request_hop_limit();
+  else if (!strcmp(argv[1], "state_hop_limit"))
+    state_hop_limit();
+  else if (!strcmp(argv[1], "state_oversize"))
+    state_oversize();
+  else if (!strcmp(argv[1], "full_reverse"))
+    full_reverse();
+  else if (!strcmp(argv[1], "full_links"))
+    full_links();
+  else if (!strcmp(argv[1], "full_requests"))
+    full_requests();
+  else if (!strcmp(argv[1], "full_open_requests"))
+    full_open_requests();
+  else if (!strcmp(argv[1], "full_queue"))
+    full_queue();
   else if (!strcmp(argv[1], "announce_same_second"))
     announce_same_second();
   else if (!strcmp(argv[1], "announce_deferred_full"))

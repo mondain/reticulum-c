@@ -5,7 +5,7 @@
  *   slow_routes_stay   a flood of announces on a fast interface (a host forwarding a network) does
  *                      not displace the routes learned on a slow radio interface
  *   fast_cannot_evict  with the table full of slow-interface routes, a fast-interface announce is
- *                      refused instead of displacing one
+ *                      dropped instead of displacing one
  *   slow_evicts_fast   with the table full of fast-interface routes, a slow-interface announce
  *                      takes a slot
  *   queue_closer_wins  with the announce queue full of far announces, a closer one takes a slot
@@ -124,7 +124,7 @@ static void fast_cannot_evict(void) {
     (void)learn(n, SLOW, 0, t, slow[i]);
   CHECK(route_count(n, t) == RNC_NODE_ROUTES);
   for (i = 0; i < 5; i++, t += 1000) {
-    CHECK(learn(n, FAST, 0, t, d) == RNC_AGAIN);
+    CHECK(learn(n, FAST, 0, t, d) == RNC_OK); /* dropped: a refusal would make the host stop reading the interface */
     CHECK(!has_route(n, d, t));
   }
   for (i = 0; i < RNC_NODE_ROUTES; i++)

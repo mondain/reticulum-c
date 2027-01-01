@@ -106,7 +106,9 @@ rnc_transfer_listener *rnc_transfer_listener_new(
     const rnc_transfer_config *config, rnc_random_fn random,
     void *random_context);
 void rnc_transfer_listener_free(rnc_transfer_listener *listener);
-/* RNC_OK: consumed; RNC_AGAIN: not ours; other: ours but not processed. */
+/* RNC_OK: consumed; RNC_AGAIN: not ours; other: ours but not processed. A link request that finds all
+ * RNC_TRANSFER_LINKS taken closes a link that was never used, or else the one idle longest; RNC_NO_SPACE when all
+ * have a transfer under way. */
 rnc_result rnc_transfer_listener_input(rnc_transfer_listener *listener,
                                        const rnc_node_event *event,
                                        uint64_t unix_seconds, uint64_t now_ms);

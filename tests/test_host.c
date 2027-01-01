@@ -396,6 +396,250 @@ static void egress_control_test(void) {
   rnc_identity_clear(&b.id);
   puts("host egress control tests passed");
 }
+/* ---- connections that take every place, or stop the node, without doing anything ---- */
+static uint16_t bp_listen(bp *b, uint32_t id, int local) {
+  rnc_host_config cfg = {0};
+  rnc_host_status st;
+  cfg.kind = RNC_HOST_TCP_LISTEN;
+  cfg.address = "127.0.0.1";
+  cfg.local = local;
+  CHECK(rnc_host_add(b->host, id, &cfg) == RNC_OK);
+  CHECK(rnc_host_get_status(b->host, id, &st) == RNC_OK && st.bound_port);
+  return st.bound_port;
+}
+/* a connection from a given loopback address (0: the usual one) to a port */
+static int bp_connect_from(bp *b, uint16_t port, uint32_t from) {
+  struct sockaddr_in a;
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  CHECK(fd >= 0);
+  memset(&a, 0, sizeof(a));
+  a.sin_family = AF_INET;
+  if (from) {
+    a.sin_addr.s_addr = htonl(from);
+    CHECK(!bind(fd, (struct sockaddr *)&a, sizeof(a)));
+  }
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  a.sin_port = htons(port);
+  CHECK(!connect(fd, (struct sockaddr *)&a, sizeof(a)));
+  CHECK(!fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK));
+  bp_step(b, 10);
+  bp_step(b, 10);
+  return fd;
+}
+/* whether the host still holds its side of a connection */
+static int bp_open(bp *b, int fd) {
+  char buf[4096];
+  ssize_t got;
+  bp_step(b, 10);
+  while ((got = read(fd, buf, sizeof(buf))) > 0) {
+  }
+  return got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+}
+static void bp_speak(bp *b, int fd) {
+  bp_send_data(fd, b->destination, 1, 20);
+  bp_step(b, 10);
+  bp_step(b, 10);
+  bp_drain_events(b);
+}
+static void bp_free(bp *b) {
+  rnc_host_free(b->host);
+  rnc_node_free(b->node);
+  rnc_identity_clear(&b->id);
+}
+/* every place taken by connections that say nothing: the oldest of those makes way, one that has spoken does not */
+static void idle_connections_test(void) {
+  bp b;
+  int fd[RNC_NODE_INTERFACES], more, i;
+  const int n = (int)RNC_NODE_INTERFACES;
+  bp_setup(&b);
+  for (i = 0; i < n; ++i) {
+    fd[i] = bp_connect(&b, 0);
+    bp_drain_events(&b);
+  }
+  bp_speak(&b, fd[0]);
+  more = bp_connect(&b, 0);
+  CHECK(bp_open(&b, more));
+  CHECK(bp_open(&b, fd[0]) && !bp_open(&b, fd[1]));
+  for (i = 2; i < n; ++i)
+    CHECK(bp_open(&b, fd[i]));
+  /* however many of them come */
+  for (i = 0; i < 3 * n; ++i) {
+    int idle = bp_connect(&b, 0);
+    bp_drain_events(&b);
+    CHECK(bp_open(&b, idle) && bp_open(&b, fd[0]));
+    close(idle);
+  }
+  /* all have spoken, and all from one address: there is no reason to prefer the newcomer */
+  close(more);
+  for (i = 1; i < n; ++i)
+    close(fd[i]);
+  for (i = 0; i < 5; ++i)
+    bp_step(&b, 10);
+  bp_drain_events(&b);
+  for (i = 1; i < n; ++i) {
+    fd[i] = bp_connect(&b, 0);
+    bp_speak(&b, fd[i]);
+  }
+  more = bp_connect(&b, 0);
+  CHECK(!bp_open(&b, more));
+  for (i = 0; i < n; ++i)
+    CHECK(bp_open(&b, fd[i]));
+  close(more);
+#ifdef __linux__ /* the whole of 127/8 is the loopback interface */
+  /* a newcomer from another address is let in at the expense of the address that holds the most places... */
+  more = bp_connect_from(&b, b.port, 0x7f000002);
+  bp_speak(&b, more);
+  CHECK(bp_open(&b, more) && !bp_open(&b, fd[0]));
+  /* ...which does not win them back */
+  close(fd[0]);
+  fd[0] = bp_connect(&b, 0);
+  CHECK(!bp_open(&b, fd[0]) && bp_open(&b, more));
+  close(more);
+#endif
+  for (i = 0; i < n; ++i)
+    close(fd[i]);
+  bp_free(&b);
+  puts("host idle connections tests passed");
+}
+static void bp_send_packet(int fd, const rnc_packet *p) {
+  uint8_t raw[RNC_MAX_MTU], framed[RNC_HOST_FRAME_MAX];
+  size_t n, m;
+  CHECK(rnc_packet_encode(p, raw, sizeof(raw), &n) == RNC_OK &&
+        rnc_host_frame_encode(RNC_HOST_HDLC, 0, raw, n, framed, sizeof(framed), &m) == RNC_OK);
+  CHECK(write(fd, framed, m) == (ssize_t)m);
+}
+static void bp_settle(bp *b) {
+  unsigned i;
+  for (i = 0; i < 100; ++i) {
+    bp_step(b, 10);
+    bp_drain_events(b);
+  }
+}
+static rnc_packet bp_announce(bp *b) {
+  rnc_identity id;
+  rnc_packet p;
+  CHECK(rnc_identity_generate(&id, random_bytes, &b->seed) == RNC_OK);
+  CHECK(rnc_announce_create(&id, "reticulum_c.bp.peer", NULL, 0, 1700000000, random_bytes, &b->seed, &p) == RNC_OK);
+  rnc_identity_clear(&id);
+  return p;
+}
+/* more packets to pass on than the node can remember: every connection is still read */
+static void full_tables_test(void) {
+  bp b;
+  int peer, other;
+  unsigned i;
+  rnc_packet far, p = {0}, late[2];
+  rnc_route route;
+  bp_setup(&b);
+  peer = bp_connect(&b, 0);
+  other = bp_connect(&b, 0);
+  far = bp_announce(&b);
+  bp_send_packet(other, &far);
+  bp_settle(&b);
+  CHECK(rnc_node_lookup(b.node, far.destination, b.now, &route) == RNC_OK);
+  p.flags = 0x40;
+  memcpy(p.destination, far.destination, 16);
+  memcpy(p.transport_id, b.id.hash, 16);
+  p.data_size = 4;
+  for (i = 0; i < 300; ++i) {
+    memcpy(p.data, &i, 4);
+    bp_send_packet(peer, &p);
+  }
+  bp_settle(&b);
+  for (i = 0; i < 2; ++i) {
+    late[i] = bp_announce(&b);
+    bp_send_packet(i ? other : peer, &late[i]);
+    bp_settle(&b);
+    CHECK(rnc_node_lookup(b.node, late[i].destination, b.now, &route) == RNC_OK);
+  }
+  close(peer);
+  close(other);
+  bp_free(&b);
+  puts("host full tables tests passed");
+}
+/* the programs of this machine are never shut out by peers from the network */
+static void local_place_test(void) {
+  bp b;
+  int fd[RNC_NODE_INTERFACES], mine[2], i;
+  const int n = (int)RNC_NODE_INTERFACES;
+  uint16_t local;
+  bp_setup(&b);
+  local = bp_listen(&b, 2, 1);
+  for (i = 0; i < n; ++i) {
+    fd[i] = bp_connect(&b, 0);
+    bp_speak(&b, fd[i]);
+  }
+  mine[0] = bp_connect_from(&b, local, 0);
+  CHECK(bp_open(&b, mine[0]) && !bp_open(&b, fd[0]));
+  bp_drain_events(&b);
+  mine[1] = bp_connect_from(&b, local, 0);
+  CHECK(bp_open(&b, mine[1]) && bp_open(&b, mine[0]) && !bp_open(&b, fd[1]));
+  bp_drain_events(&b);
+  close(fd[0]);
+  fd[0] = bp_connect(&b, 0); /* and a peer does not take a place back from them, though they have said nothing */
+  CHECK(!bp_open(&b, fd[0]) && bp_open(&b, mine[0]) && bp_open(&b, mine[1]));
+  for (i = 0; i < n; ++i)
+    close(fd[i]);
+  close(mine[0]);
+  close(mine[1]);
+  bp_free(&b);
+  puts("host local place tests passed");
+}
+/* a local client, or a server this host connected to, that stops reading holds the node up no longer than a peer
+ * that connected to it does (egress_control) */
+static void stuck_stream_test(int outgoing) {
+  bp b;
+  int stuck, healthy, lfd = -1;
+  uint32_t id;
+  unsigned i;
+  uint64_t received = 0, before;
+  rnc_host_status ss, hs;
+  bp_setup(&b);
+  if (outgoing) {
+    struct sockaddr_in a = {0};
+    socklen_t size = sizeof(a);
+    int small = 2048;
+    rnc_host_config cfg = {0};
+    lfd = socket(AF_INET, SOCK_STREAM, 0);
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(lfd >= 0 && !setsockopt(lfd, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small)) &&
+          !bind(lfd, (struct sockaddr *)&a, sizeof(a)) && !listen(lfd, 4) &&
+          !getsockname(lfd, (struct sockaddr *)&a, &size));
+    cfg.kind = RNC_HOST_TCP_CONNECT;
+    cfg.address = "127.0.0.1";
+    cfg.port = ntohs(a.sin_port);
+    CHECK(rnc_host_add(b.host, 2, &cfg) == RNC_OK);
+    stuck = accept(lfd, NULL, NULL);
+    CHECK(stuck >= 0);
+    for (i = 0; i < 5; ++i)
+      bp_step(&b, 10);
+    id = 2;
+  } else {
+    stuck = bp_connect_from(&b, bp_listen(&b, 2, 1), 0);
+    id = bp_peer(0);
+  }
+  healthy = bp_connect(&b, 0);
+  for (i = 0; i < 60 && !(rnc_host_get_status(b.host, id, &ss) == RNC_OK && ss.tx_stalled); ++i)
+    bp_flood(&b, healthy, &received, 500, 2);
+  CHECK(rnc_host_get_status(b.host, id, &ss) == RNC_OK && ss.tx_stalled);
+  before = received;
+  bp_flood(&b, healthy, &received, 100, 5);
+  CHECK(received >= before + 50u * 400u); /* the other kept receiving */
+  for (i = 0; i < 200 && rnc_host_get_status(b.host, id, &ss) == RNC_OK && ss.online; ++i) {
+    bp_step(&b, 100);
+    bp_drain_events(&b);
+  }
+  CHECK(i < 200); /* dropped; the connection this host made is made again later */
+  CHECK((rnc_host_get_status(b.host, id, &ss) == RNC_OK) == outgoing);
+  CHECK(rnc_host_get_status(b.host, bp_peer(outgoing ? 0 : 1), &hs) == RNC_OK && hs.online);
+  close(stuck);
+  close(healthy);
+  if (lfd >= 0)
+    close(lfd);
+  bp_free(&b);
+  puts("host stuck stream tests passed");
+}
 static void network(void) {
   unsigned ar = 0, br = 90;
   uint8_t key[64] = {0}, dest[16];
@@ -2458,6 +2702,16 @@ int main(int argc, char **argv) {
     ingress_control_test();
   else if (!strcmp(argv[1], "egress_control"))
     egress_control_test();
+  else if (!strcmp(argv[1], "idle_connections"))
+    idle_connections_test();
+  else if (!strcmp(argv[1], "local_place"))
+    local_place_test();
+  else if (!strcmp(argv[1], "stuck_local"))
+    stuck_stream_test(0);
+  else if (!strcmp(argv[1], "stuck_outgoing"))
+    stuck_stream_test(1);
+  else if (!strcmp(argv[1], "full_tables"))
+    full_tables_test();
   else if (!strcmp(argv[1], "pressure"))
     serial_pressure_test();
   else if (!strcmp(argv[1], "device"))

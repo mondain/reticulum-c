@@ -1,5 +1,6 @@
 #include "service_msgpack.h"
 #include "crypto_backend.h"
+#include "internal.h"
 #include <reticulum_c/rnc_buffer.h>
 #include <reticulum_c/rnc_link.h>
 #include <reticulum_c/rnc_resource.h>
@@ -181,6 +182,7 @@ typedef struct listener_slot {
   conn c;
   uint8_t remote[16];
   int identified;
+  uint64_t accepted, last_use; /* order of acceptance, and of the last use by a peer that may use the listener (0: none) */
 } listener_slot;
 struct rnc_transfer_listener {
   rnc_node *node;
@@ -191,6 +193,7 @@ struct rnc_transfer_listener {
   void *random_context;
   uint8_t *scratch;
   listener_slot slots[RNC_TRANSFER_LINKS];
+  uint64_t order;
 };
 rnc_transfer_listener *rnc_transfer_listener_new(
     rnc_node *node, const rnc_identity *identity, const uint8_t destination[16],
@@ -257,16 +260,45 @@ static int listed(const rnc_transfer_listener *l, const uint8_t hash[16]) {
 static int authorized(const rnc_transfer_listener *l, const listener_slot *s) {
   return l->config.allow_all || (s->identified && listed(l, s->remote));
 }
+/* Frees a place in a full table: a link that was never used goes first, the oldest before others, then the one used
+ * longest ago; never one with a transfer or a request under way. NULL when there is none. */
+static listener_slot *slot_reclaim(rnc_transfer_listener *l, uint64_t unix_seconds, uint64_t now) {
+  listener_slot *s = NULL;
+  rnc_link_event le;
+  size_t i;
+  for (i = 0; i < RNC_TRANSFER_LINKS; i++) {
+    listener_slot *c = &l->slots[i];
+    if (authorized(l, c) && (rnc_resource_active(c->c.rx) || rnc_resource_active(c->c.tx) ||
+                             rnc_service_busy(c->c.service, now)))
+      continue;
+    if (!s || c->last_use < s->last_use || (c->last_use == s->last_use && c->accepted < s->accepted))
+      s = c;
+  }
+  if (!s)
+    return NULL;
+  (void)rnc_link_close(s->c.link, now); /* its peer is told */
+  while (rnc_link_poll(s->c.link, &le) == RNC_OK)
+    if (le.type == RNC_LINK_SEND)
+      (void)rnc_node_send(l->node, &le.packet, unix_seconds, now);
+  slot_release(l, s);
+  return s;
+}
 static rnc_result accept_link(rnc_transfer_listener *l,
-                              const rnc_node_event *event, uint64_t now) {
+                              const rnc_node_event *event, uint64_t unix_seconds, uint64_t now) {
   listener_slot *s = NULL;
   size_t i;
   rnc_result result;
+  /* RNS 1.6 link request stamps, when enforced: before any link is given up for the request */
+  result = rnc_node_check_link_request(l->node, l->destination, &event->packet);
+  if (result != RNC_OK)
+    return result;
   for (i = 0; i < RNC_TRANSFER_LINKS; i++)
     if (!l->slots[i].used) {
       s = &l->slots[i];
       break;
     }
+  if (!s)
+    s = slot_reclaim(l, unix_seconds, now);
   if (!s)
     return RNC_NO_SPACE;
   memset(s, 0, sizeof(*s));
@@ -286,8 +318,6 @@ static rnc_result accept_link(rnc_transfer_listener *l,
   }
   result = rnc_link_configure_mtu(
       s->c.link, rnc_node_link_mtu_on(l->node, event->interface_id));
-  if (result == RNC_OK) /* RNS 1.6 link request stamps, when enforced */
-    result = rnc_node_check_link_request(l->node, l->destination, &event->packet);
   if (result == RNC_OK)
     result = rnc_link_accept(s->c.link, &l->identity, l->destination,
                              &event->packet, now);
@@ -304,6 +334,7 @@ static rnc_result accept_link(rnc_transfer_listener *l,
     return result;
   }
   s->used = 1;
+  s->accepted = ++l->order;
   return RNC_OK;
 }
 rnc_result rnc_transfer_listener_input(rnc_transfer_listener *l,
@@ -312,7 +343,6 @@ rnc_result rnc_transfer_listener_input(rnc_transfer_listener *l,
   const rnc_packet *p;
   size_t i;
   rnc_result result;
-  (void)unix_seconds;
   if (!l || !event)
     return RNC_INVALID;
   if (event->type != RNC_NODE_LOCAL)
@@ -321,7 +351,7 @@ rnc_result rnc_transfer_listener_input(rnc_transfer_listener *l,
   if ((p->flags & 3u) == RNC_LINKREQUEST)
     return memcmp(p->destination, l->destination, 16)
                ? RNC_AGAIN
-               : accept_link(l, event, now_ms);
+               : accept_link(l, event, unix_seconds, now_ms);
   for (i = 0; i < RNC_TRANSFER_LINKS; i++)
     if (l->slots[i].used && !memcmp(l->slots[i].c.id, p->destination, 16)) {
       {
@@ -346,6 +376,7 @@ static void listener_requests(rnc_transfer_listener *l, listener_slot *s,
     int found;
     if (event.type != RNC_SERVICE_REQUEST || !authorized(l, s))
       continue; /* the reference stays silent for unauthorised fetches */
+    s->last_use = ++l->order;
     if (!rmp_len(&r, 1, &n) || !rmp_take(&r, n, &path) || r.i != r.n) {
       answer[0] = 0xc2;
       (void)rnc_service_respond(s->c.service, event.request_id, answer, 1, now);
@@ -416,6 +447,7 @@ static rnc_result listener_dispatch(rnc_transfer_listener *l, listener_slot *s,
   if (le->type == RNC_LINK_PACKET && le->context == 2) {
     if (!authorized(l, s))
       return RNC_OK;
+    s->last_use = ++l->order;
     return rnc_resource_accept(s->c.rx, le->data, le->size, now);
   }
   if (le->type == RNC_LINK_PACKET || le->type == RNC_LINK_RESOURCE_PACKET) {
@@ -446,8 +478,12 @@ rnc_result rnc_transfer_listener_tick(rnc_transfer_listener *l,
         memcpy(s->remote, le.identity_hash, 16);
         s->c.in.has_identity = 1;
         memcpy(s->c.in.identity, le.identity_hash, 16);
-        if (!l->config.allow_all && !listed(l, s->remote))
-          (void)rnc_link_close(s->c.link, now_ms);
+        if (!l->config.allow_all) {
+          if (listed(l, s->remote))
+            s->last_use = ++l->order;
+          else
+            (void)rnc_link_close(s->c.link, now_ms);
+        }
       } else if (le.type == RNC_LINK_PACKET ||
                  le.type == RNC_LINK_RESOURCE_PACKET ||
                  le.type == RNC_LINK_CLOSED) {

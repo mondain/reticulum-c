@@ -281,6 +281,8 @@ unsigned rnc_node_hops_to(rnc_node *node, const uint8_t destination[16],
 rnc_result rnc_node_set_accepts_links(rnc_node *node, const uint8_t destination[16],
                                       int accepts);
 int rnc_node_accepts_links(rnc_node *node, const uint8_t destination[16]);
+/* RNC_AGAIN: the events must be polled first, then give the packet again. Nothing else asks for that: a table that
+ * is full makes room, or the packet is dropped with RNC_OK. */
 rnc_result rnc_node_input(rnc_node *node, uint32_t interface_id,
                           const rnc_packet *packet, uint64_t unix_seconds,
                           uint64_t now_ms);

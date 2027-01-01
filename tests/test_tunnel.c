@@ -419,6 +419,32 @@ static void peer_blackholed(void) {
   rnc_node_free(p.a);
   rnc_node_free(p.b);
 }
+/* A path at 128 hops has no wire form: the saved tunnel leaves it out and keeps the others. */
+static void persist_hop_limit(void) {
+  pair p;
+  rnc_packet syn, near, far;
+  rnc_tunnel_info t;
+  rnc_node *fresh;
+  static uint8_t blob[RNC_NODE_TUNNEL_STATE_MAX];
+  size_t written;
+  setup(&p);
+  syn = synthesis(&p, p.hash);
+  CHECK(rnc_node_input(p.b, 1, &syn, 1700000000, p.now) == RNC_OK);
+  near = announce_from(&p, 1700000000);
+  CHECK(rnc_announce_create(&p.peer, "tunnel.far", NULL, 0, 1700000000, rng, NULL, &far) == RNC_OK);
+  far.hops = 127;
+  CHECK(rnc_node_input(p.b, 1, &far, 1700000000, p.now) == RNC_OK);
+  CHECK(rnc_node_input(p.b, 1, &near, 1700000000, p.now) == RNC_OK);
+  CHECK(rnc_node_tunnel_at(p.b, 0, &t) == RNC_OK && t.paths == 2);
+  CHECK(rnc_node_tunnels_export(p.b, &p.b_id, 1700000010, p.now + 10000, blob, sizeof(blob), &written) == RNC_OK);
+  fresh = rnc_node_new(&p.b_id, 1, rng, NULL);
+  CHECK(fresh);
+  CHECK(rnc_node_tunnels_import(fresh, &p.b_id, 1700000020, p.now + 20000, blob, written) == RNC_OK);
+  CHECK(rnc_node_tunnel_at(fresh, 0, &t) == RNC_OK && t.paths == 1);
+  rnc_node_free(fresh);
+  rnc_node_free(p.a);
+  rnc_node_free(p.b);
+}
 int main(int argc, char **argv) {
   CHECK(argc == 2);
   if (!strcmp(argv[1], "establish"))
@@ -433,6 +459,8 @@ int main(int argc, char **argv) {
     expires();
   else if (!strcmp(argv[1], "persist"))
     persistence();
+  else if (!strcmp(argv[1], "persist_hop_limit"))
+    persist_hop_limit();
   else if (!strcmp(argv[1], "extension"))
     accepts_extension();
   else if (!strcmp(argv[1], "extension_reject"))

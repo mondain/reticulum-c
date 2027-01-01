@@ -1572,6 +1572,9 @@ rnc_result rnc_resource_metadata(const rnc_resource *r, void *data, size_t cap,
   *written = r->metadata_size;
   return RNC_OK;
 }
+int rnc_resource_active(const rnc_resource *r) {
+  return r && r->state != RES_IDLE && r->state != RES_DONE && r->state != RES_FAILED;
+}
 int rnc_resource_is_complete(const rnc_resource *r) {
   return r && r->state == RES_DONE;
 }
