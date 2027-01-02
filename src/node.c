@@ -546,6 +546,11 @@ static void request_keep(rnc_node *n, const node_request *entry, uint64_t now) {
     }
     from[i] = n->requests[i].ingress;
   }
+  for (i = 0; entry->ingress && i < RNC_NODE_REQUESTS; i++)
+    if (!from[i]) { /* this node's own search: its entry only lets the answer past ingress control */
+      n->requests[i] = *entry;
+      return;
+    }
   holder = most_held(n, from, RNC_NODE_REQUESTS, entry->ingress);
   for (i = 0; i < RNC_NODE_REQUESTS; i++) {
     node_request *q = &n->requests[i];
@@ -815,8 +820,8 @@ static rnc_result interface_gone(rnc_node *n, uint32_t id, int returns) {
     if (n->reverse[i].in == id || n->reverse[i].out == id)
       n->reverse[i].used = 0;
   for (i = 0; i < RNC_NODE_REQUESTS; i++)
-    if (n->requests[i].ingress == id)
-      n->requests[i].used = 0;
+    if (n->requests[i].ingress == id) /* nobody to answer any more, but the path is still awaited */
+      n->requests[i].ingress = 0, n->requests[i].pending = 0;
   for (i = 0; i < RNC_NODE_QUEUE; i++)
     if (n->queued[i].iface == id)
       n->queued[i].used = 0;
@@ -2562,7 +2567,7 @@ rnc_result rnc_node_request_path_ex(rnc_node *n, const uint8_t address[16],
   rnc_packet p;
   rnc_result r;
   node_interface *iface = NULL;
-  size_t wire;
+  size_t i, wire;
   uint8_t raw[RNC_MTU];
   if (!n || !address || now < n->now || (tag && (!tag_size || tag_size > 16)))
     return RNC_INVALID;
@@ -2600,6 +2605,18 @@ rnc_result rnc_node_request_path_ex(rnc_node *n, const uint8_t address[16],
       return RNC_PROTOCOL;
     if (!search_within_cap(n, iface, wire, now))
       return RNC_AGAIN;
+  }
+  { /* noted without an interface to answer to: ingress control lets the answer through */
+    node_request entry = {0};
+    entry.used = 1;
+    entry.expiry = after(now, REQUEST_LIFETIME);
+    memcpy(entry.destination, address, 16);
+    memcpy(entry.tag, tag, tag_size);
+    entry.tag_size = tag_size;
+    for (i = 0; i < RNC_NODE_REQUESTS; i++)
+      if (n->requests[i].used && !n->requests[i].ingress && same(n->requests[i].destination, address))
+        n->requests[i].used = 0;
+    request_keep(n, &entry, now);
   }
   if (iface)
     emit(n, RNC_NODE_SEND, interface_id, &p);
