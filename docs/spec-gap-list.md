@@ -50,7 +50,7 @@ The native MCU firmware (PlatformIO boards, see [mcu/README.md](../mcu/README.md
 | IMPL | Announce rebroadcast with jitter, HEADER_2 rewrite | |
 | IMPL | Announce bandwidth cap, lowest-hops-first | Configurable per interface through `rnc_interface_policy` and daemon `announce_cap`; default 2% |
 | IMPL | Path request/response (context 11), tag dedup, 15s pending table | |
-| IMPL | Link request forwarding, link table, reverse-path validation, MTU clamp | |
+| IMPL | Link request forwarding, link table, reverse-path validation, MTU clamp | The hop count of a path is corrected by a validated link proof |
 | IMPL | IFAC (derive, apply, verify, tag size 1-64) | `src/ifac.c` |
 | IMPL | Wire format, MTU 500..4096 with 3B signalling | |
 | IMPL | Crypto primitives | OpenSSL backend (`src/crypto.c`); optional portable backend (`src/crypto_portable.c`, vendored Monocypher), documented in [PROVENANCE.md](../PROVENANCE.md) |

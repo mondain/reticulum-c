@@ -160,7 +160,7 @@ typedef struct node_reverse {
 } node_reverse;
 typedef struct node_link {
   int used, local, active;
-  uint8_t id[16];
+  uint8_t id[16], destination[16];
   uint32_t in, out;
   uint8_t in_hops, out_hops;
   rnc_identity signer;
@@ -2684,6 +2684,18 @@ static rnc_result proof_link(node_link *l, const rnc_packet *p) {
   }
   return rnc_identity_verify(&l->signer, signed_data, size, p->data);
 }
+/* The proof of a link, its signature checked, came over `hops` hops and not as many as the path had: the path got
+ * longer or shorter since its announce. The link takes the new count, and so does the path unless it has been
+ * learned anew meanwhile. A path of one hop names no relay and can only stay direct. */
+static void link_rebalance(rnc_node *n, node_link *l, uint8_t hops, uint64_t now) {
+  node_route *route = route_find(n, l->destination, now);
+  char label[33];
+  rnc_logf(RNC_LOG_DEBUG, "node", "path to %s is %u hop(s) and not %u, by the proof of a link",
+           rnc_hex_label(l->destination, 16, label), (unsigned)hops, (unsigned)l->out_hops);
+  if (route && route->route.interface_id == l->out && route->route.hops == l->out_hops && route->route.hops > 1)
+    route->route.hops = hops;
+  l->out_hops = hops;
+}
 static rnc_result link_id(const rnc_packet *p, uint8_t id[16]) {
   rnc_packet q = *p;
   uint8_t hash[32];
@@ -2734,6 +2746,7 @@ static rnc_result forward(rnc_node *n, uint32_t ingress, rnc_packet *p,
       memset(l, 0, sizeof(*l));
       l->used = 1;
       memcpy(l->id, id, 16);
+      memcpy(l->destination, p->destination, 16);
       l->in = ingress;
       l->out = route->route.interface_id;
       l->in_hops = p->hops;
@@ -3056,11 +3069,13 @@ static rnc_result input_from(rnc_node *n, uint32_t ingress, const rnc_packet *pa
         n->input_class = RNC_INPUT_LINK_RX;
       r = RNC_OK;
     } else if (type == RNC_PROOF && p.context == 255) {
-      if (ingress != l->out || p.hops != l->out_hops)
+      if (ingress != l->out || (l->active && p.hops != l->out_hops))
         return RNC_PROTOCOL;
       r = proof_link(l, &p);
       if (r != RNC_OK)
         return r;
+      if (p.hops != l->out_hops)
+        link_rebalance(n, l, p.hops, now);
       l->active = 1;
       l->expiry = after(now, 180000u);
       emit(n, RNC_NODE_SEND, l->in, &p);

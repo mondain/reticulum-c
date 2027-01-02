@@ -1473,9 +1473,8 @@ static void full_reverse(void) {
   rnc_identity_clear(&self);
   rnc_identity_clear(&far);
 }
-/* `far` accepts the link that `request` asked for: the node then carries its traffic */
-static void link_accepted(rnc_node *n, const rnc_identity *far, const rnc_packet *request, uint32_t from,
-                          uint64_t now, uint8_t id[16]) {
+/* `far` accepts the link that `request` asked for */
+static rnc_packet link_proof(const rnc_identity *far, const rnc_packet *request, uint8_t id[16]) {
   rnc_packet proof = {0};
   uint8_t hash[32], signed_data[80];
   CHECK(rnc_packet_hash(request, hash) == RNC_OK);
@@ -1489,6 +1488,12 @@ static void link_accepted(rnc_node *n, const rnc_identity *far, const rnc_packet
   memcpy(signed_data + 48, far->public_key + 32, 32);
   CHECK(rnc_identity_sign(far, signed_data, 80, proof.data) == RNC_OK);
   proof.data_size = 96;
+  return proof;
+}
+/* ...and the node then carries its traffic */
+static void link_accepted(rnc_node *n, const rnc_identity *far, const rnc_packet *request, uint32_t from,
+                          uint64_t now, uint8_t id[16]) {
+  rnc_packet proof = link_proof(far, request, id);
   CHECK(rnc_node_input(n, 2, &proof, 1000, now) == RNC_OK);
   CHECK(sends(n, from) == 1);
 }
@@ -1499,6 +1504,73 @@ static int link_carried(rnc_node *n, const uint8_t id[16], uint32_t from, uint64
   memcpy(p.destination, id, 16);
   p.data_size = 20;
   return rnc_node_input(n, from, &p, 1000, now) == RNC_OK && sends(n, 2) == 1;
+}
+static unsigned route_hops(rnc_node *n, const uint8_t destination[16], uint64_t now) {
+  rnc_route route;
+  size_t i;
+  for (i = 0; rnc_node_route_at(n, i, now, &route) == RNC_OK; i++)
+    if (!memcmp(route.destination, destination, 16))
+      return route.hops;
+  return 0;
+}
+/* whether what the far end sends on the link, `hops` on the wire, is carried back to interface 1 */
+static int link_answered(rnc_node *n, const uint8_t id[16], uint8_t hops, uint64_t now) {
+  rnc_packet p = {0};
+  p.flags = RNC_LINK << 2;
+  p.hops = hops;
+  memcpy(p.destination, id, 16);
+  p.data_size = 20;
+  return rnc_node_input(n, 2, &p, 1000, now) == RNC_OK && sends(n, 1) == 1;
+}
+/* The path to a destination got longer or shorter since its announce. The proof of a link then comes back with
+ * another hop count; when its signature is good, the link works and the path takes the count (Transport.inbound). */
+static void link_hops(void) {
+  rnc_identity self = identity(), near = identity(), far = identity(), stranger = identity();
+  rnc_packet near_announce, announce, request, proof, forged;
+  rnc_node *n = relay_node(&self, &near, &near_announce);
+  uint8_t id[16];
+  unsigned i;
+  CHECK(rnc_announce_create(&far, "link.hops", NULL, 0, 1000, rng, NULL, &announce) == RNC_OK);
+  announce.flags = (uint8_t)(announce.flags | 0x50u);
+  memset(announce.transport_id, 9, 16);
+  announce.hops = 2;
+  CHECK(rnc_node_input(n, 2, &announce, 1000, 2100) == RNC_OK);
+  CHECK(rnc_node_tick(n, 1000, 5000) == RNC_OK);
+  discard(n);
+  CHECK(route_hops(n, announce.destination, 5000) == 3);
+  for (i = 0; i < 2; i++) { /* one hop more than announced, then two fewer */
+    const uint8_t wire = i ? 1 : 3;
+    const uint64_t now = 6000 + 1000 * i;
+    request = to_relay(&self, &announce, RNC_LINKREQUEST);
+    CHECK(rnc_node_input(n, 1, &request, 1000, now) == RNC_OK && sends(n, 2) == 1);
+    forged = link_proof(&stranger, &request, id);
+    forged.hops = wire;
+    CHECK(rnc_node_input(n, 2, &forged, 1000, now) != RNC_OK && sends(n, 1) == 0);
+    proof = link_proof(&far, &request, id);
+    proof.hops = wire;
+    CHECK(rnc_node_input(n, 3, &proof, 1000, now) != RNC_OK && sends(n, 1) == 0); /* not where the request went */
+    CHECK(route_hops(n, announce.destination, now) == (i ? 4u : 3u));
+    CHECK(rnc_node_input(n, 2, &proof, 1000, now) == RNC_OK && sends(n, 1) == 1);
+    CHECK(route_hops(n, announce.destination, now) == wire + 1u);
+    CHECK(link_carried(n, id, 1, now) && link_answered(n, id, wire, now));
+    /* an open link keeps its count: the same proof by another way, as on a shared channel, changes nothing */
+    proof.hops = 5;
+    CHECK(rnc_node_input(n, 2, &proof, 1000, now) != RNC_OK && sends(n, 1) == 0);
+    CHECK(route_hops(n, announce.destination, now) == wire + 1u);
+    CHECK(link_answered(n, id, wire, now) && !link_answered(n, id, 5, now));
+  }
+  /* a neighbour that answers by a longer way: the link works, but its path names no relay and stays direct */
+  request = to_relay(&self, &near_announce, RNC_LINKREQUEST);
+  CHECK(rnc_node_input(n, 1, &request, 1000, 9000) == RNC_OK && sends(n, 2) == 1);
+  proof = link_proof(&near, &request, id);
+  proof.hops = 1;
+  CHECK(rnc_node_input(n, 2, &proof, 1000, 9000) == RNC_OK && sends(n, 1) == 1);
+  CHECK(link_answered(n, id, 1, 9000) && route_hops(n, near_announce.destination, 9000) == 1);
+  rnc_node_free(n);
+  rnc_identity_clear(&self);
+  rnc_identity_clear(&near);
+  rnc_identity_clear(&far);
+  rnc_identity_clear(&stranger);
 }
 static void full_links(void) {
   rnc_identity self = identity(), far = identity();
@@ -1871,6 +1943,8 @@ int main(int argc, char **argv) {
     announce_same_second();
   else if (!strcmp(argv[1], "announce_deferred_full"))
     announce_deferred_full();
+  else if (!strcmp(argv[1], "link_hops"))
+    link_hops();
   else if (!strcmp(argv[1], "drops"))
     drops();
   else if (!strcmp(argv[1], "hop_filter"))
