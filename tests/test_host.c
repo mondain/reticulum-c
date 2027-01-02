@@ -1675,7 +1675,9 @@ static void rnode_tcp_test(void) {
   uint16_t port = 0;
   int listener, accepted;
   detect_tap tap;
-  rnc_identity id;
+  rnc_identity id, neighbour;
+  rnc_packet heard;
+  rnc_route route;
   rnc_node *node;
   rnc_host *host;
   rnc_host_config cfg = {0};
@@ -1720,6 +1722,11 @@ static void rnode_tcp_test(void) {
   CHECK(tap.detects >= 2 && status.radio_ready);
   CHECK(rnc_host_get_status(host, 1, &status) == RNC_OK && status.radio_ready &&
         status.online);
+  /* a neighbour on the radio is known */
+  CHECK(rnc_identity_generate(&neighbour, random_bytes, &rng) == RNC_OK);
+  CHECK(rnc_announce_create(&neighbour, "host.radio", NULL, 0, 1700000000, random_bytes, &rng, &heard) == RNC_OK);
+  CHECK(rnc_node_input(node, 1, &heard, 1700000000, now) == RNC_OK);
+  CHECK(rnc_node_lookup(node, heard.destination, now, &route) == RNC_OK);
   /* the line drops: the host reconnects and detects again */
   close(accepted);
   accepted = accept_within(host, listener, &now, 1000);
@@ -1738,8 +1745,18 @@ static void rnode_tcp_test(void) {
       break;
   }
   CHECK(status.radio_ready && tap.detects >= 1 && tap.config_frames >= 6);
+  /* and the neighbour is known without a new announce */
+  CHECK(rnc_node_lookup(node, heard.destination, now, &route) == RNC_OK && route.interface_id == 1);
   close(accepted);
   close(listener);
+  /* an interface that is taken out takes its paths along, also while its line is down */
+  for (i = 0; i < 100 && status.online; ++i) {
+    CHECK(rnc_host_step(host, 0, 1700000000, now += 10) == RNC_OK);
+    CHECK(rnc_host_get_status(host, 1, &status) == RNC_OK);
+  }
+  CHECK(!status.online && rnc_host_remove(host, 1) == RNC_OK);
+  CHECK(rnc_node_add_interface(node, 1, 10000) == RNC_OK);
+  CHECK(rnc_node_lookup(node, heard.destination, now, &route) == RNC_AGAIN);
   rnc_host_free(host);
   rnc_node_free(node);
   puts("host RNode TCP tests passed");

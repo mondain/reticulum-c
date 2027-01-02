@@ -189,6 +189,164 @@ static void search_modes(void) {
     rnc_node_free(n);
   }
 }
+/* The mode of an interface decides which announces go out on it. A path search goes out on it whatever its mode: it
+ * is how a client of an access point is found that has not announced itself since this node started. */
+static void search_targets(void) {
+  static const rnc_interface_mode modes[] = {RNC_MODE_FULL,    RNC_MODE_GATEWAY,  RNC_MODE_ACCESS_POINT,
+                                             RNC_MODE_ROAMING, RNC_MODE_BOUNDARY, RNC_MODE_INTERNAL};
+  static const rnc_interface_mode from[] = {RNC_MODE_GATEWAY, RNC_MODE_ROAMING, RNC_MODE_ACCESS_POINT};
+  uint8_t dest[16] = {9};
+  size_t i, k;
+  for (k = 0; k < sizeof(from) / sizeof(from[0]); k++)
+    for (i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+      rnc_interface_policy p1 = {0}, p2 = {0};
+      rnc_packet q = request_for(dest, (uint8_t)(1 + i));
+      rnc_node *n;
+      p1.mode = from[k];
+      p2.mode = modes[i];
+      n = make(&p1, &p2);
+      CHECK(rnc_node_input(n, 1, &q, 1000, 0) == RNC_OK);
+      CHECK(path_requests_on(n, 2) == 1);
+      rnc_node_free(n);
+    }
+  { /* a program on this machine asks */
+    rnc_interface_policy p2 = {0};
+    rnc_packet q = request_for(dest, 50);
+    rnc_node *n;
+    p2.mode = RNC_MODE_ACCESS_POINT;
+    n = make(NULL, &p2);
+    CHECK(rnc_node_local_interface(n, 1, 1) == RNC_OK);
+    CHECK(rnc_node_input(n, 1, &q, 1000, 0) == RNC_OK);
+    CHECK(path_requests_on(n, 2) == 1);
+    rnc_node_free(n);
+  }
+}
+/* Searches passed on for others share the announce cap of a slow interface (Transport.request_path, recursive): at 2 %
+ * of 10 kbit/s the next one may go a few seconds later. A program on this machine does not wait. */
+static void search_cap(void) {
+  rnc_interface_policy p1 = {0}, p2 = {0};
+  uint8_t dest[16] = {7};
+  int local;
+  for (local = 0; local < 2; local++) {
+    rnc_identity id;
+    rnc_node *n;
+    rnc_packet q;
+    CHECK(rnc_identity_generate(&id, rng, NULL) == RNC_OK);
+    n = rnc_node_new(&id, 1, rng, NULL);
+    CHECK(n && rnc_node_add_interface(n, 1, 1000000) == RNC_OK && rnc_node_add_interface(n, 2, 10000) == RNC_OK);
+    p1.mode = RNC_MODE_GATEWAY;
+    p2.mode = RNC_MODE_ACCESS_POINT;
+    CHECK(rnc_node_interface_policy(n, 1, &p1) == RNC_OK && rnc_node_interface_policy(n, 2, &p2) == RNC_OK);
+    if (local)
+      CHECK(rnc_node_local_interface(n, 1, 1) == RNC_OK);
+    q = request_for(dest, 1);
+    CHECK(rnc_node_input(n, 1, &q, 1000, 0) == RNC_OK);
+    CHECK(path_requests_on(n, 2) == 1);
+    q = request_for(dest, 2);
+    CHECK(rnc_node_input(n, 1, &q, 1000, 1000) == RNC_OK);
+    CHECK(path_requests_on(n, 2) == (size_t)local);
+    q = request_for(dest, 3);
+    CHECK(rnc_node_input(n, 1, &q, 1000, 6000) == RNC_OK);
+    CHECK(path_requests_on(n, 2) == 1);
+    rnc_node_free(n);
+  }
+}
+/* An announce that only waits out its random delay does not hold up a search; one that the cap holds back does. */
+static void search_queued(void) {
+  rnc_interface_policy p1 = {0}, p2 = {0};
+  uint8_t dest[16] = {8};
+  rnc_packet a, q;
+  rnc_node *n;
+  size_t i;
+  p1.mode = RNC_MODE_GATEWAY;
+  n = make(&p1, &p2);
+  a = fresh_announce(1000);
+  CHECK(rnc_node_input(n, 1, &a, 1000, 0) == RNC_OK);
+  q = request_for(dest, 1);
+  CHECK(rnc_node_input(n, 1, &q, 1000, 0) == RNC_OK);
+  CHECK(path_requests_on(n, 2) == 1);
+  rnc_node_free(n);
+  p2.announce_cap_permille = 1;
+  p1.ingress.disabled = 1;
+  n = make(&p1, &p2);
+  for (i = 0; i < 2; i++) {
+    a = fresh_announce(1000);
+    CHECK(rnc_node_input(n, 1, &a, 1000, 0) == RNC_OK);
+  }
+  CHECK(rnc_node_tick(n, 1000, 600) == RNC_OK); /* one goes out, the other waits for the cap */
+  CHECK(path_requests_on(n, 2) == 0);
+  q = request_for(dest, 2);
+  CHECK(rnc_node_input(n, 1, &q, 1000, 600) == RNC_OK);
+  CHECK(path_requests_on(n, 2) == 0);
+  rnc_node_free(n);
+}
+/* While a burst of announces is held back, the answer to a search is not: whoever asked is waiting for it. It makes no
+ * difference whether this node asked for itself or a program on this machine did, nor whether that program is still
+ * connected: one that only asks leaves at once (Transport.path_requests). */
+static void search_answer(void) {
+  int asked;
+  for (asked = 0; asked < 4; asked++) {
+    rnc_node *n = make(NULL, NULL);
+    rnc_packet a, q;
+    rnc_node_event e;
+    size_t i;
+    for (i = 0; i < 12; i++) {
+      a = fresh_announce(1000);
+      CHECK(rnc_node_input(n, 1, &a, 1000, 100 * i) == RNC_OK);
+      while (rnc_node_poll(n, &e) == RNC_OK)
+        ;
+    }
+    CHECK(!known(n, &a, 1200)); /* held back */
+    a = fresh_announce(1000);
+    a.context = 11;
+    if (asked == 1)
+      CHECK(rnc_node_request_path(n, a.destination, 1300) == RNC_OK);
+    if (asked >= 2) {
+      CHECK(rnc_node_local_interface(n, 2, 1) == RNC_OK);
+      q = request_for(a.destination, 1);
+      CHECK(rnc_node_input(n, 2, &q, 1000, 1300) == RNC_OK);
+    }
+    if (asked == 3)
+      CHECK(rnc_node_remove_interface(n, 2) == RNC_OK);
+    while (rnc_node_poll(n, &e) == RNC_OK)
+      ;
+    CHECK(rnc_node_input(n, 1, &a, 1000, 1800) == RNC_OK);
+    CHECK(known(n, &a, 1800) == (asked != 0));
+    rnc_node_free(n);
+  }
+  { /* this node's own searches do not cost a neighbour one of its own, whose entry brings the answer back */
+    rnc_interface_policy p1 = {0};
+    uint8_t dest[16] = {6};
+    rnc_packet a[2], q;
+    rnc_node_event e;
+    rnc_node *n;
+    size_t i, answers = 0;
+    p1.mode = RNC_MODE_GATEWAY;
+    n = make(&p1, NULL);
+    for (i = 0; i < 302; i++) { /* more than the table holds, between two searches of the neighbour */
+      if (i == 0 || i == 301) {
+        a[i != 0] = fresh_announce(1000);
+        q = request_for(a[i != 0].destination, 1);
+        CHECK(rnc_node_input(n, 1, &q, 1000, 1000 * (i != 0)) == RNC_OK);
+        CHECK(path_requests_on(n, 2) == 1);
+        continue;
+      }
+      dest[1] = (uint8_t)i;
+      dest[2] = (uint8_t)(i >> 8);
+      CHECK(rnc_node_request_path(n, dest, 0) == RNC_OK);
+      while (path_requests_on(n, 2))
+        ;
+    }
+    for (i = 0; i < 2; i++) {
+      a[i].context = 11;
+      CHECK(rnc_node_input(n, 2, &a[i], 1000, 1500) == RNC_OK);
+      while (rnc_node_poll(n, &e) == RNC_OK)
+        answers += e.type == RNC_NODE_SEND && e.interface_id == 1 && e.packet.context == 11;
+    }
+    CHECK(answers == 2);
+    rnc_node_free(n);
+  }
+}
 /* A flood of path requests from a gateway interface stops being forwarded. */
 static void pr_burst(void) {
   rnc_interface_policy policy = {0};
@@ -237,6 +395,14 @@ int main(int argc, char **argv) {
     known_exempt();
   else if (!strcmp(argv[1], "search_modes"))
     search_modes();
+  else if (!strcmp(argv[1], "search_targets"))
+    search_targets();
+  else if (!strcmp(argv[1], "search_cap"))
+    search_cap();
+  else if (!strcmp(argv[1], "search_queued"))
+    search_queued();
+  else if (!strcmp(argv[1], "search_answer"))
+    search_answer();
   else if (!strcmp(argv[1], "pr_burst"))
     pr_burst();
   else if (!strcmp(argv[1], "egress"))

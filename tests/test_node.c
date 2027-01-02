@@ -620,6 +620,92 @@ static void state_test(void) {
   rnc_identity_clear(&id);
   rnc_identity_clear(&remote);
 }
+static rnc_packet away_announce(const rnc_identity *who, uint64_t at) {
+  rnc_packet p;
+  CHECK(rnc_announce_create(who, "node.away", NULL, 0, at, rng, NULL, &p) == RNC_OK);
+  return p;
+}
+/* A radio that is away for a moment: its paths are not used meanwhile and are there again when it is back. */
+static void interface_away(void) {
+  rnc_identity self = identity(), src = identity();
+  rnc_packet a = away_announce(&src, 1000), newer;
+  rnc_route route;
+  uint8_t state[2048];
+  size_t written, i;
+  int round;
+  for (round = 0; round < 7; round++) {
+    rnc_node *n = rnc_node_new(&self, 1, rng, NULL);
+    CHECK(n && rnc_node_add_interface(n, 1, 10000) == RNC_OK && rnc_node_add_interface(n, 2, 1000000) == RNC_OK);
+    CHECK(rnc_node_input(n, 1, &a, 1000, 10) == RNC_OK);
+    discard(n);
+    CHECK(rnc_node_interface_away(n, 1) == RNC_OK);
+    CHECK(rnc_node_interface_away(n, 1) == RNC_STATE);
+    CHECK(rnc_node_lookup(n, a.destination, 20, &route) == RNC_AGAIN);
+    CHECK(rnc_node_route_at(n, 0, 20, &route) == RNC_AGAIN);
+    switch (round) {
+    case 1: /* the same announce comes back by another way: the path it had is the better one */
+      newer = a;
+      newer.hops = 3;
+      CHECK(rnc_node_input(n, 2, &newer, 1000, 30) == RNC_OK);
+      CHECK(rnc_node_lookup(n, a.destination, 30, &route) == RNC_OK && route.interface_id == 2);
+      break;
+    case 2: /* a later announce by another way: the destination has moved */
+      newer = away_announce(&src, 1005);
+      CHECK(rnc_node_input(n, 2, &newer, 1005, 30) == RNC_OK);
+      break;
+    case 3: /* taken out for good */
+      CHECK(rnc_node_remove_interface(n, 1) == RNC_STATE);
+      break;
+    case 4: /* told to forget it */
+      (void)rnc_node_drop_path(n, a.destination);
+      break;
+    case 5: /* blocked meanwhile */
+      CHECK(rnc_node_blackhole(n, src.hash, 0, NULL, 0) == RNC_OK);
+      break;
+    case 6: /* saved meanwhile */
+      CHECK(rnc_node_state_export(n, &self, 1000, 40, state, sizeof(state), &written) == RNC_OK);
+      rnc_node_free(n);
+      n = rnc_node_new(&self, 1, rng, NULL);
+      CHECK(n && rnc_node_add_interface(n, 1, 10000) == RNC_OK);
+      CHECK(rnc_node_state_import(n, &self, 1001, 50, state, written) == RNC_OK);
+      break;
+    default:
+      break;
+    }
+    discard(n);
+    if (round != 6)
+      CHECK(rnc_node_add_interface(n, 1, 10000) == RNC_OK);
+    if (round == 2)
+      CHECK(rnc_node_lookup(n, a.destination, 60, &route) == RNC_OK && route.interface_id == 2);
+    else if (round >= 3 && round <= 5)
+      CHECK(rnc_node_lookup(n, a.destination, 60, &route) == RNC_AGAIN);
+    else
+      CHECK(rnc_node_lookup(n, a.destination, 60, &route) == RNC_OK && route.interface_id == 1 && route.hops == 1);
+    CHECK(rnc_node_route_at(n, 1, 60, &route) == RNC_AGAIN); /* never twice */
+    rnc_node_free(n);
+  }
+  for (round = 0; round < 2; round++) {
+    /* a full table: the paths of a radio that is away stay, like those of one that is there, however many announces a
+     * fast network brings meanwhile. The other way round they are the first to go. */
+    const uint32_t gone = round ? 1000000 : 10000, there = round ? 10000 : 1000000;
+    rnc_node *n = rnc_node_new(&self, 1, rng, NULL);
+    CHECK(n && rnc_node_add_interface(n, 1, gone) == RNC_OK && rnc_node_add_interface(n, 2, there) == RNC_OK);
+    CHECK(rnc_node_input(n, 1, &a, 1000, 10) == RNC_OK);
+    discard(n);
+    CHECK(rnc_node_interface_away(n, 1) == RNC_OK);
+    for (i = 0; i < RNC_NODE_ROUTES + 5u; i++) {
+      rnc_identity other = identity();
+      newer = away_announce(&other, 1000);
+      CHECK(rnc_node_input(n, 2, &newer, 1000, 100000 + 20000 * i) == RNC_OK);
+      discard(n);
+      CHECK(rnc_node_lookup(n, newer.destination, 100000 + 20000 * i, &route) == RNC_OK);
+    }
+    CHECK(rnc_node_add_interface(n, 1, gone) == RNC_OK);
+    CHECK(rnc_node_lookup(n, a.destination, 100000 + 20000 * i, &route) == (round ? RNC_AGAIN : RNC_OK));
+    CHECK(rnc_node_route_at(n, RNC_NODE_ROUTES - 1, 100000 + 20000 * i, &route) == RNC_OK);
+    rnc_node_free(n);
+  }
+}
 static void local_clients(void) {
   rnc_identity own = identity(), remote = identity(), child = identity();
   rnc_node *n = rnc_node_new(&own, 0, rng, NULL);
@@ -1387,9 +1473,8 @@ static void full_reverse(void) {
   rnc_identity_clear(&self);
   rnc_identity_clear(&far);
 }
-/* `far` accepts the link that `request` asked for: the node then carries its traffic */
-static void link_accepted(rnc_node *n, const rnc_identity *far, const rnc_packet *request, uint32_t from,
-                          uint64_t now, uint8_t id[16]) {
+/* `far` accepts the link that `request` asked for */
+static rnc_packet link_proof(const rnc_identity *far, const rnc_packet *request, uint8_t id[16]) {
   rnc_packet proof = {0};
   uint8_t hash[32], signed_data[80];
   CHECK(rnc_packet_hash(request, hash) == RNC_OK);
@@ -1403,6 +1488,12 @@ static void link_accepted(rnc_node *n, const rnc_identity *far, const rnc_packet
   memcpy(signed_data + 48, far->public_key + 32, 32);
   CHECK(rnc_identity_sign(far, signed_data, 80, proof.data) == RNC_OK);
   proof.data_size = 96;
+  return proof;
+}
+/* ...and the node then carries its traffic */
+static void link_accepted(rnc_node *n, const rnc_identity *far, const rnc_packet *request, uint32_t from,
+                          uint64_t now, uint8_t id[16]) {
+  rnc_packet proof = link_proof(far, request, id);
   CHECK(rnc_node_input(n, 2, &proof, 1000, now) == RNC_OK);
   CHECK(sends(n, from) == 1);
 }
@@ -1413,6 +1504,73 @@ static int link_carried(rnc_node *n, const uint8_t id[16], uint32_t from, uint64
   memcpy(p.destination, id, 16);
   p.data_size = 20;
   return rnc_node_input(n, from, &p, 1000, now) == RNC_OK && sends(n, 2) == 1;
+}
+static unsigned route_hops(rnc_node *n, const uint8_t destination[16], uint64_t now) {
+  rnc_route route;
+  size_t i;
+  for (i = 0; rnc_node_route_at(n, i, now, &route) == RNC_OK; i++)
+    if (!memcmp(route.destination, destination, 16))
+      return route.hops;
+  return 0;
+}
+/* whether what the far end sends on the link, `hops` on the wire, is carried back to interface 1 */
+static int link_answered(rnc_node *n, const uint8_t id[16], uint8_t hops, uint64_t now) {
+  rnc_packet p = {0};
+  p.flags = RNC_LINK << 2;
+  p.hops = hops;
+  memcpy(p.destination, id, 16);
+  p.data_size = 20;
+  return rnc_node_input(n, 2, &p, 1000, now) == RNC_OK && sends(n, 1) == 1;
+}
+/* The path to a destination got longer or shorter since its announce. The proof of a link then comes back with
+ * another hop count; when its signature is good, the link works and the path takes the count (Transport.inbound). */
+static void link_hops(void) {
+  rnc_identity self = identity(), near = identity(), far = identity(), stranger = identity();
+  rnc_packet near_announce, announce, request, proof, forged;
+  rnc_node *n = relay_node(&self, &near, &near_announce);
+  uint8_t id[16];
+  unsigned i;
+  CHECK(rnc_announce_create(&far, "link.hops", NULL, 0, 1000, rng, NULL, &announce) == RNC_OK);
+  announce.flags = (uint8_t)(announce.flags | 0x50u);
+  memset(announce.transport_id, 9, 16);
+  announce.hops = 2;
+  CHECK(rnc_node_input(n, 2, &announce, 1000, 2100) == RNC_OK);
+  CHECK(rnc_node_tick(n, 1000, 5000) == RNC_OK);
+  discard(n);
+  CHECK(route_hops(n, announce.destination, 5000) == 3);
+  for (i = 0; i < 2; i++) { /* one hop more than announced, then two fewer */
+    const uint8_t wire = i ? 1 : 3;
+    const uint64_t now = 6000 + 1000 * i;
+    request = to_relay(&self, &announce, RNC_LINKREQUEST);
+    CHECK(rnc_node_input(n, 1, &request, 1000, now) == RNC_OK && sends(n, 2) == 1);
+    forged = link_proof(&stranger, &request, id);
+    forged.hops = wire;
+    CHECK(rnc_node_input(n, 2, &forged, 1000, now) != RNC_OK && sends(n, 1) == 0);
+    proof = link_proof(&far, &request, id);
+    proof.hops = wire;
+    CHECK(rnc_node_input(n, 3, &proof, 1000, now) != RNC_OK && sends(n, 1) == 0); /* not where the request went */
+    CHECK(route_hops(n, announce.destination, now) == (i ? 4u : 3u));
+    CHECK(rnc_node_input(n, 2, &proof, 1000, now) == RNC_OK && sends(n, 1) == 1);
+    CHECK(route_hops(n, announce.destination, now) == wire + 1u);
+    CHECK(link_carried(n, id, 1, now) && link_answered(n, id, wire, now));
+    /* an open link keeps its count: the same proof by another way, as on a shared channel, changes nothing */
+    proof.hops = 5;
+    CHECK(rnc_node_input(n, 2, &proof, 1000, now) != RNC_OK && sends(n, 1) == 0);
+    CHECK(route_hops(n, announce.destination, now) == wire + 1u);
+    CHECK(link_answered(n, id, wire, now) && !link_answered(n, id, 5, now));
+  }
+  /* a neighbour that answers by a longer way: the link works, but its path names no relay and stays direct */
+  request = to_relay(&self, &near_announce, RNC_LINKREQUEST);
+  CHECK(rnc_node_input(n, 1, &request, 1000, 9000) == RNC_OK && sends(n, 2) == 1);
+  proof = link_proof(&near, &request, id);
+  proof.hops = 1;
+  CHECK(rnc_node_input(n, 2, &proof, 1000, 9000) == RNC_OK && sends(n, 1) == 1);
+  CHECK(link_answered(n, id, 1, 9000) && route_hops(n, near_announce.destination, 9000) == 1);
+  rnc_node_free(n);
+  rnc_identity_clear(&self);
+  rnc_identity_clear(&near);
+  rnc_identity_clear(&far);
+  rnc_identity_clear(&stranger);
 }
 static void full_links(void) {
   rnc_identity self = identity(), far = identity();
@@ -1749,6 +1907,8 @@ int main(int argc, char **argv) {
     local_clients();
   else if (!strcmp(argv[1], "local_pr"))
     local_path_request();
+  else if (!strcmp(argv[1], "interface_away"))
+    interface_away();
   else if (!strcmp(argv[1], "state"))
     state_test();
   else if (!strcmp(argv[1], "mesh"))
@@ -1783,6 +1943,8 @@ int main(int argc, char **argv) {
     announce_same_second();
   else if (!strcmp(argv[1], "announce_deferred_full"))
     announce_deferred_full();
+  else if (!strcmp(argv[1], "link_hops"))
+    link_hops();
   else if (!strcmp(argv[1], "drops"))
     drops();
   else if (!strcmp(argv[1], "hop_filter"))
