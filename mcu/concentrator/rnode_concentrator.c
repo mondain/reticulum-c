@@ -13,6 +13,9 @@
  * the same setting is answered at once; without them, the first "radio on" from the host
  * blocks for the one to three seconds lgw_start() takes, which some hosts time out on.
  *
+ * Under systemd with WatchdogSec= the main loop reports once a second, so that a program that hangs
+ * (the library waits for the card without a limit in places) is restarted like one that ended.
+ *
  * Uses the portable radio core (mcu/radio: air framing, CSMA, airtime budget, the RNode
  * device protocol). See the README.md of the chip's directory.
  */
@@ -23,16 +26,20 @@
 #include <getopt.h>
 #include <poll.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/random.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
 #define HEALTH_INTERVAL_US 10000000u
+#define ALIVE_INTERVAL_US 1000000u
 
 /* RESET from the device (0x55 0xf8): the host closes the port and sets the radio up again */
 static const uint8_t DEVICE_RESET[] = {0xC0, 0x55, 0xF8, 0xC0};
@@ -47,6 +54,26 @@ static uint64_t mono_us(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
+
+/* sd_notify(3) "WATCHDOG=1" without its library; nothing when not run by a service manager */
+static void tell_alive(void) {
+  static const char message[] = "WATCHDOG=1";
+  static int fd = -1;
+  const char *path = getenv("NOTIFY_SOCKET");
+  struct sockaddr_un to;
+  size_t size = path ? strlen(path) : 0;
+  if (!size || size >= sizeof(to.sun_path))
+    return;
+  if (fd < 0 && (fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0)) < 0)
+    return;
+  memset(&to, 0, sizeof(to));
+  to.sun_family = AF_UNIX;
+  memcpy(to.sun_path, path, size);
+  if (path[0] == '@') /* an abstract address */
+    to.sun_path[0] = '\0';
+  (void)sendto(fd, message, sizeof(message) - 1u, MSG_NOSIGNAL, (const struct sockaddr *)&to,
+               (socklen_t)(offsetof(struct sockaddr_un, sun_path) + size));
 }
 
 /* rnc_lora_if needs only the clock from the HAL; the concentrator is reached through libloragw */
@@ -136,7 +163,7 @@ int main(int argc, char **argv) {
   const char *link_path = NULL;
   double airtime = 1.0;
   int master, slave, verbose = 0, was_on = 0, once = 0, opt;
-  uint64_t last_stats = 0, last_health;
+  uint64_t last_stats = 0, last_health, last_alive = 0;
   struct termios tio;
   struct sigaction sa;
   static const struct option common[] = {
@@ -252,6 +279,10 @@ int main(int argc, char **argv) {
     uint64_t now;
     unsigned wait;
     now = mono_us();
+    if (now - last_alive >= ALIVE_INTERVAL_US) {
+      last_alive = now;
+      tell_alive();
+    }
     rnc_rnode_pump(&rn, &io, now);
     wait = rnc_rnode_step(&rn, now);
     rnc_rnode_pump(&rn, &io, now);

@@ -2,14 +2,17 @@
 # The SX1301 RNode program with a stand-in card, driven by a real reticulum-c-node over its pty:
 #   test_rnode_sx1301.sh PROGRAM NODE CTL
 # A card that fails its first two starts still ends with the interface up; a node stopped in the
-# middle of a transmission leaves the next one working; a card that stops answering is restarted.
+# middle of a transmission leaves the next one working; a card that stops answering is restarted;
+# the service manager hears from the program while it works, and no longer once it hangs.
 set -u
 PROGRAM=$1 NODE=$2 CTL=$3
 T=$(mktemp -d) || exit 1
-program= node=
+program= node= manager=
 cleanup() {
   [ -n "$node" ] && kill "$node" 2>/dev/null
+  rm -f "$T/hang"
   [ -n "$program" ] && kill "$program" 2>/dev/null
+  [ -n "$manager" ] && kill "$manager" 2>/dev/null
   wait 2>/dev/null
   rm -rf "$T"
 }
@@ -62,7 +65,22 @@ instance_name = sx1301-test-$$
     codingrate = 5
 CONFIG
 
-FAKE_LGW_DIR=$T FAKE_LGW_START_FAILS=2 FAKE_LGW_TX_POLLS=100 "$PROGRAM" --no-reset --link "$T/radio" \
+# stands in for systemd: one line in `alive` for every message
+python3 -c '
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+s.bind(sys.argv[1] + "/notify")
+while True:
+    m = s.recv(256).decode()
+    with open(sys.argv[1] + "/alive", "a") as f:
+        f.write(m + "\n")
+' "$T" &
+manager=$!
+wait_for 5 "socket of the stand-in service manager" test -S "$T/notify"
+alive() { grep -c '^WATCHDOG=1$' "$T/alive" 2>/dev/null; }
+heard() { [ "$(alive)" -gt "$1" ]; }
+
+NOTIFY_SOCKET=$T/notify FAKE_LGW_DIR=$T FAKE_LGW_START_FAILS=2 FAKE_LGW_TX_POLLS=100 "$PROGRAM" --no-reset --link "$T/radio" \
   --freq 915000000 --bw 500000 --sf 8 --cr 5 --txp 20 --airtime 100 > "$T/program.log" 2>&1 &
 program=$!
 wait_for 5 "first start of the card" more '^start' 0
@@ -105,6 +123,18 @@ sent=$(count '^send')
 ctl path -w 1 0123456789abcdef0123456789abcdef > /dev/null &
 wait_for 15 "transmission after the card's restart" more '^send' "$sent"
 echo "ok: a card that stopped answering was restarted"
+
+wait_for 5 "sign of life" heard 0
+wait_for 5 "further sign of life" heard "$(alive)"
+touch "$T/hang"
+wait_for 20 "hanging program" test -e "$T/hanging"
+sleep 1 # what was sent before is written down by now
+silent=$(alive)
+sleep 3
+[ "$(alive)" = "$silent" ] || fail "signs of life from a program that hangs"
+rm "$T/hang"
+wait_for 5 "sign of life after the hang" heard "$silent"
+echo "ok: signs of life stop when the program hangs"
 
 kill "$program"
 wait "$program" || fail "exit status of the program"
