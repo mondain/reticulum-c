@@ -684,21 +684,24 @@ static void interface_away(void) {
     CHECK(rnc_node_route_at(n, 1, 60, &route) == RNC_AGAIN); /* never twice */
     rnc_node_free(n);
   }
-  { /* paths of an interface that is away make room for paths that can be used */
+  for (round = 0; round < 2; round++) {
+    /* a full table: the paths of a radio that is away stay, like those of one that is there, however many announces a
+     * fast network brings meanwhile. The other way round they are the first to go. */
+    const uint32_t gone = round ? 1000000 : 10000, there = round ? 10000 : 1000000;
     rnc_node *n = rnc_node_new(&self, 1, rng, NULL);
-    CHECK(n && rnc_node_add_interface(n, 1, 10000) == RNC_OK && rnc_node_add_interface(n, 2, 1000000) == RNC_OK);
+    CHECK(n && rnc_node_add_interface(n, 1, gone) == RNC_OK && rnc_node_add_interface(n, 2, there) == RNC_OK);
     CHECK(rnc_node_input(n, 1, &a, 1000, 10) == RNC_OK);
     discard(n);
     CHECK(rnc_node_interface_away(n, 1) == RNC_OK);
-    for (i = 0; i < RNC_NODE_ROUTES; i++) {
+    for (i = 0; i < RNC_NODE_ROUTES + 5u; i++) {
       rnc_identity other = identity();
       newer = away_announce(&other, 1000);
       CHECK(rnc_node_input(n, 2, &newer, 1000, 100000 + 20000 * i) == RNC_OK);
       discard(n);
       CHECK(rnc_node_lookup(n, newer.destination, 100000 + 20000 * i, &route) == RNC_OK);
     }
-    CHECK(rnc_node_add_interface(n, 1, 10000) == RNC_OK);
-    CHECK(rnc_node_lookup(n, a.destination, 100000 + 20000 * i, &route) == RNC_AGAIN);
+    CHECK(rnc_node_add_interface(n, 1, gone) == RNC_OK);
+    CHECK(rnc_node_lookup(n, a.destination, 100000 + 20000 * i, &route) == (round ? RNC_AGAIN : RNC_OK));
     CHECK(rnc_node_route_at(n, RNC_NODE_ROUTES - 1, 100000 + 20000 * i, &route) == RNC_OK);
     rnc_node_free(n);
   }

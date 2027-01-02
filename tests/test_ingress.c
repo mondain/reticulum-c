@@ -251,6 +251,35 @@ static void search_cap(void) {
     rnc_node_free(n);
   }
 }
+/* An announce that only waits out its random delay does not hold up a search; one that the cap holds back does. */
+static void search_queued(void) {
+  rnc_interface_policy p1 = {0}, p2 = {0};
+  uint8_t dest[16] = {8};
+  rnc_packet a, q;
+  rnc_node *n;
+  size_t i;
+  p1.mode = RNC_MODE_GATEWAY;
+  n = make(&p1, &p2);
+  a = fresh_announce(1000);
+  CHECK(rnc_node_input(n, 1, &a, 1000, 0) == RNC_OK);
+  q = request_for(dest, 1);
+  CHECK(rnc_node_input(n, 1, &q, 1000, 0) == RNC_OK);
+  CHECK(path_requests_on(n, 2) == 1);
+  rnc_node_free(n);
+  p2.announce_cap_permille = 1;
+  p1.ingress.disabled = 1;
+  n = make(&p1, &p2);
+  for (i = 0; i < 2; i++) {
+    a = fresh_announce(1000);
+    CHECK(rnc_node_input(n, 1, &a, 1000, 0) == RNC_OK);
+  }
+  CHECK(rnc_node_tick(n, 1000, 600) == RNC_OK); /* one goes out, the other waits for the cap */
+  CHECK(path_requests_on(n, 2) == 0);
+  q = request_for(dest, 2);
+  CHECK(rnc_node_input(n, 1, &q, 1000, 600) == RNC_OK);
+  CHECK(path_requests_on(n, 2) == 0);
+  rnc_node_free(n);
+}
 /* A flood of path requests from a gateway interface stops being forwarded. */
 static void pr_burst(void) {
   rnc_interface_policy policy = {0};
@@ -303,6 +332,8 @@ int main(int argc, char **argv) {
     search_targets();
   else if (!strcmp(argv[1], "search_cap"))
     search_cap();
+  else if (!strcmp(argv[1], "search_queued"))
+    search_queued();
   else if (!strcmp(argv[1], "pr_burst"))
     pr_burst();
   else if (!strcmp(argv[1], "egress"))

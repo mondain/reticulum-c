@@ -119,7 +119,7 @@ typedef struct node_route {
   rnc_route route;
   rnc_packet packet;
   uint64_t used_ms; /* when the route was last heard (announced) or used: eviction order */
-  int away;         /* not in use while its interface is away, and kept for its return */
+  uint32_t away;    /* not in use while its interface is away, and kept for its return: the bitrate it had */
 } node_route;
 typedef struct node_tunnel_path {
   int used;
@@ -349,18 +349,13 @@ static node_route *route_find(rnc_node *n, const uint8_t address[16],
     }
   return NULL;
 }
-/* A place for a new route that costs no route in use: a free one, else that of an interface that is away. */
+/* A free place for a new route. */
 static node_route *route_place(rnc_node *n, uint64_t now) {
-  node_route *away = NULL;
   size_t i;
-  for (i = 0; i < RNC_NODE_ROUTES; i++) {
-    node_route *r = &n->routes[i];
-    if ((!r->used && !r->away) || r->route.expires_ms <= now)
-      return r;
-    if (r->away && (!away || r->used_ms < away->used_ms))
-      away = r;
-  }
-  return away;
+  for (i = 0; i < RNC_NODE_ROUTES; i++)
+    if ((!n->routes[i].used && !n->routes[i].away) || n->routes[i].route.expires_ms <= now)
+      return &n->routes[i];
+  return NULL;
 }
 static node_destination *destination_find(rnc_node *n,
                                           const uint8_t address[16]) {
@@ -792,6 +787,7 @@ size_t rnc_node_drop_announce_queues(rnc_node *n) {
 }
 static rnc_result interface_gone(rnc_node *n, uint32_t id, int returns) {
   node_interface *iface;
+  uint32_t away;
   size_t i;
   if (!n || !id)
     return RNC_INVALID;
@@ -802,6 +798,7 @@ static rnc_result interface_gone(rnc_node *n, uint32_t id, int returns) {
   iface = interface(n, id);
   if (!iface)
     return RNC_STATE;
+  away = returns ? iface->bitrate : 0;
   memset(iface, 0, sizeof(*iface));
   for (i = 0; i < RNC_NODE_TUNNELS; i++)
     if (n->tunnels[i].used && n->tunnels[i].interface_id == id)
@@ -809,7 +806,7 @@ static rnc_result interface_gone(rnc_node *n, uint32_t id, int returns) {
   for (i = 0; i < RNC_NODE_ROUTES; i++)
     if (n->routes[i].used && n->routes[i].route.interface_id == id) {
       n->routes[i].used = 0;
-      n->routes[i].away = returns;
+      n->routes[i].away = away;
     }
   for (i = 0; i < RNC_NODE_LINKS; i++)
     if (n->links[i].in == id || n->links[i].out == id)
@@ -1201,13 +1198,14 @@ static int egress_limit_pr(node_interface *i, uint64_t now) {
   return freq_hz(&i->op, now, 1, 1) > ic_hz(i->ingress.ec_pr_freq_mhz, 5000u) &&
          i->op.count >= 2;
 }
-/* Transport.request_path, recursive: a search for somebody else shares the announce cap of the interface, and waits
- * for announces that are queued there. 1 if it may go now; its air time is then counted. */
+/* Transport.request_path, recursive: a search for somebody else shares the announce cap of the interface, and is left
+ * out while the cap holds back an announce there (not one that waits out its random delay). 1 if it may go now; its air
+ * time is then counted. */
 static int search_within_cap(rnc_node *n, node_interface *out, size_t wire, uint64_t now) {
   const uint64_t share = (uint64_t)out->bitrate * (out->cap ? out->cap : 20u);
   size_t i;
   for (i = 0; i < RNC_NODE_QUEUE; i++)
-    if (n->queued[i].used && n->queued[i].iface == out->id)
+    if (n->queued[i].used && n->queued[i].iface == out->id && n->queued[i].due <= now)
       return 0;
   if (out->announce_after > now)
     return 0;
@@ -2135,10 +2133,11 @@ static size_t route_victim(rnc_node *n, uint32_t ingress) {
     const node_interface *from;
     uint32_t rate;
     int wanted = 0;
-    if (!n->routes[i].used)
+    if (!n->routes[i].used && !n->routes[i].away)
       continue;
     from = interface(n, n->routes[i].route.interface_id);
-    rate = from ? from->bitrate : UINT32_MAX; /* its interface is gone: the cheapest to lose */
+    /* its interface is gone: the cheapest to lose, unless it is expected back */
+    rate = n->routes[i].away ? n->routes[i].away : from ? from->bitrate : UINT32_MAX;
     if (rate < in->bitrate)
       continue;
     for (k = 0; k < RNC_NODE_REQUESTS; k++)
