@@ -65,6 +65,10 @@ typedef struct rnc_rnode {
   uint64_t report_ms;             /* when the next channel report is due */
   const rnc_rnode_sensors *sensors; /* borrowed; NULL: none */
   uint64_t sensor_ms;               /* when the next temperature and battery reports are due */
+  /* told of a setting the radio cannot do, with its command (1 to 5) and value; NULL: nobody. The protocol has no
+   * answer for that, so the host only sees that its setting is not confirmed. */
+  void (*refused)(void *context, uint8_t command, int32_t value);
+  void *refused_context;
   /* parser */
   uint8_t in[RNC_RNODE_IN_MAX];
   uint16_t in_len;
